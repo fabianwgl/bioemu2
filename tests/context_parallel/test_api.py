@@ -35,7 +35,7 @@ from bioemu2.sampling import generate_samples
 from bioemu2.structure import AllAtomStructure, BatchAllAtomStructure
 from bioemu2.structure.batch import batch_collate
 from bioemu2.structure.preparation import prepare_structure
-from tests.context_parallel.helpers import spawn_cp_test, spawn_cpu_cp_test
+from tests.context_parallel.helpers import requires_triton, spawn_cp_test, spawn_cpu_cp_test
 
 
 def run_model_loading_cpu(
@@ -373,6 +373,7 @@ def run_api_on_gpu(
         assert np.isfinite(samples.xyz).all()
 
 
+@requires_triton
 def test_multi_node_model_loading(checkpoint: Path) -> None:
     # Four ranks on two simulated nodes of two ranks each.
     spawn_cpu_cp_test(

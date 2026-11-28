@@ -33,6 +33,7 @@ from tests.context_parallel.helpers import (
     assert_output_placement,
     assert_replicate_values_against_rank0,
     gather_n_assert_parity_at_rank0,
+    requires_triton,
     spawn_cp_test,
     spawn_cpu_cp_test,
 )
@@ -362,6 +363,7 @@ def test_full_forward_parity_on_gpu(score_model: BioMoaCModel) -> None:
     )
 
 
+@requires_triton
 @pytest.mark.serial
 @CPU_MESHES
 def test_with_context_parity_on_cpu(
@@ -388,6 +390,7 @@ def test_with_context_parity_on_cpu(
     )
 
 
+@requires_triton
 @pytest.mark.serial
 @CPU_MESHES
 def test_full_forward_parity_on_cpu(

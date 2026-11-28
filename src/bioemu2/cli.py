@@ -178,14 +178,16 @@ def _speed_options(function: Callable) -> Callable:
         click.option(
             "--low-memory/--no-low-memory",
             default=None,
-            help="Chunk transitions and pair-weighted averaging to cut peak memory. "
-            "Default: on for mps and for CPU on macOS, off elsewhere.",
+            help="Cut peak memory: chunk transitions and pair-weighted averaging, and cap "
+            "the MSA depth for larger systems (rows x tokens <= 750k, at least 512 rows) "
+            "unless --max-msa-rows is given. Default: on for mps and for CPU on macOS, "
+            "off elsewhere.",
         ),
         click.option(
             "--max-msa-rows",
             type=click.IntRange(min=1),
             help="Keep only the first N MSA rows (query first). Trunk memory grows "
-            "linearly with MSA depth; ColabFold returns up to 4092 rows.",
+            "linearly with MSA depth. Overrides the --low-memory cap.",
         ),
         click.option(
             "--precision",

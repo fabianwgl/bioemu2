@@ -15,12 +15,14 @@ import bioemu2.model as model_api
 import bioemu2.sampling as sampling_api
 from bioemu2 import cli, load_model, sample_equilibrium
 from bioemu2.biomoa.models.score_model import TrunkEmbeddings
-from bioemu2.data_interface import Protein, System
+from bioemu2.data_interface import Ligand, Protein, System
 from bioemu2.denoising.rigid_align import weighted_rigid_align
 from bioemu2.model import (
     LOW_MEMORY_CONFIG_OVERRIDES,
     InferenceModel,
+    _approx_num_tokens,
     default_low_memory,
+    low_memory_msa_rows,
     resolve_device,
 )
 from bioemu2.msa.alignment import MSA
@@ -192,6 +194,52 @@ def test_max_msa_rows_matches_manual_subsampling(tiny_checkpoint: Path) -> None:
     for name, tensor in expected.items():
         torch.testing.assert_close(actual[name], tensor, rtol=0, atol=0)
     assert not torch.equal(uncapped["pair"], expected["pair"])
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "rows"),
+    [(10, 75_000), (214, 3504), (370, 2027), (1465, 512), (5000, 512), (0, 750_000)],
+)
+def test_low_memory_msa_rows_budget(num_tokens: int, rows: int) -> None:
+    assert low_memory_msa_rows(num_tokens) == rows
+
+
+def test_approx_num_tokens_counts_residues_and_ligand_atoms() -> None:
+    assert _approx_num_tokens(SYSTEM) == len(SEQUENCE)
+    with_ligand = System(
+        entities=[
+            Protein(sequence=SEQUENCE, asym_ids=["A"]),
+            Ligand(smiles="CCO", asym_ids=["L"]),
+        ]
+    )
+    assert _approx_num_tokens(with_ligand) == len(SEQUENCE) + 3
+
+
+def test_low_memory_caps_msa_rows_unless_overridden(
+    tiny_checkpoint: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Shrink the budget so the 3-row test alignment is cut to 2 rows for 9 tokens.
+    monkeypatch.setattr(model_api, "LOW_MEMORY_MSA_ROW_TOKEN_BUDGET", 2 * len(SEQUENCE))
+    monkeypatch.setattr(model_api, "LOW_MEMORY_MIN_MSA_ROWS", 1)
+    plain = load_model(checkpoint_path=tiny_checkpoint, device="cpu", low_memory=False)
+    auto = load_model(checkpoint_path=tiny_checkpoint, device="cpu", low_memory=True)
+    explicit = load_model(
+        checkpoint_path=tiny_checkpoint, device="cpu", low_memory=True, max_msa_rows=3
+    )
+
+    def embed(model: InferenceModel[TrunkEmbeddings], msa: MSA) -> dict[str, torch.Tensor]:
+        return _embedding_tensors(model.embed(SYSTEM, msa=msa, mode="equilibrium"))
+
+    two_rows = embed(plain, DEEP_MSA[:2])
+    three_rows = embed(plain, DEEP_MSA)
+    with caplog.at_level("INFO", logger=model_api.__name__):
+        capped = embed(auto, DEEP_MSA)
+    assert "at most 2 MSA rows" in caplog.text
+    overridden = embed(explicit, DEEP_MSA)
+    for name in two_rows:
+        torch.testing.assert_close(capped[name], two_rows[name], rtol=0, atol=1e-5, msg=name)
+        torch.testing.assert_close(overridden[name], three_rows[name], rtol=0, atol=1e-5, msg=name)
+    assert not torch.allclose(two_rows["pair"], three_rows["pair"], atol=1e-5)
 
 
 # --- MPS (Apple Silicon GPU) -----------------------------------------------------

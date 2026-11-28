@@ -19,6 +19,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
 import bioemu2.context_parallel.ops.outer_product_mean as cp_opm
+from bioemu2 import HAS_TRITON
 from bioemu2.context_parallel.distributed.comm import Ring2DComm
 from bioemu2.context_parallel.distributed.manager import DistributedManager
 from bioemu2.context_parallel.utils.session import cp_session
@@ -214,6 +215,13 @@ def _run_in_cp_session(
         test_fn(rank, device, mesh, ring_comm, device_manager)
     assert not dist.is_initialized()
     assert not DistributedManager._state
+
+
+# The context-parallel outer-product mean has no non-Triton kernel, and Triton ships
+# for Linux only, so tests that run it are skipped elsewhere (e.g. macOS).
+requires_triton = pytest.mark.skipif(
+    not HAS_TRITON, reason="Context-parallel outer-product mean requires Triton (Linux only)"
+)
 
 
 def spawn_cpu_cp_test(

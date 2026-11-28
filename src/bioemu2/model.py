@@ -53,6 +53,35 @@ LOW_MEMORY_CONFIG_OVERRIDES: dict[str, object] = {
     "score_model.tiling_cfg.transition_chunk_size": 128,
 }
 
+# Low-memory MSA depth budget: keep rows x tokens at or below this, but never fewer
+# than LOW_MEMORY_MIN_MSA_ROWS rows. Measured on MPS in fp32: trunk memory grows by
+# about 1.9 KB per row-token (0.34 GiB per 512 rows at 370 tokens), on top of about
+# 27 KB per token pair. 750k row-tokens is about 1.4 GiB.
+LOW_MEMORY_MSA_ROW_TOKEN_BUDGET = 750_000
+LOW_MEMORY_MIN_MSA_ROWS = 512
+
+
+def low_memory_msa_rows(num_tokens: int) -> int:
+    """Return the MSA row cap that low-memory mode applies to a system of this size."""
+    return max(LOW_MEMORY_MIN_MSA_ROWS, LOW_MEMORY_MSA_ROW_TOKEN_BUDGET // max(1, num_tokens))
+
+
+def _approx_num_tokens(system: System) -> int:
+    """Estimate the token count: one per polymer residue, one per ligand heavy atom.
+
+    Modified residues, which are tokenized per atom, are counted as one token.
+    """
+    ligand_chains = {
+        asym_id
+        for entity in system.entities
+        if entity.entity_type == "ligand"
+        for asym_id in entity.asym_ids
+    }
+    return sum(
+        chain.n_atoms if chain.chain_id in ligand_chains else chain.n_residues
+        for chain in system.topology.chains
+    )
+
 
 class InferenceModel[TrunkT: TrunkEmbeddings | CPTrunkEmbeddings](Protocol):
     """Model interface required for sampling structures."""
@@ -140,6 +169,7 @@ class _InferenceModel(nn.Module):
         embedding_cache_dir: Path | None = None,
         matmul_precision: str | None = None,
         max_msa_rows: int | None = None,
+        auto_msa_rows: bool = False,
     ) -> None:
         """Initialize the inference wrapper.
 
@@ -153,6 +183,8 @@ class _InferenceModel(nn.Module):
             max_msa_rows: Keep only the first this many MSA rows (query row first) before
                 embedding, or None to use the full alignment. Trunk memory grows linearly
                 with MSA depth.
+            auto_msa_rows: When ``max_msa_rows`` is None, cap the rows from the system
+                size instead (see ``low_memory_msa_rows``).
         """
         super().__init__()
         self.score_model = score_model
@@ -162,6 +194,7 @@ class _InferenceModel(nn.Module):
         self.embedding_cache_dir = embedding_cache_dir
         self._matmul_precision = matmul_precision
         self.max_msa_rows = max_msa_rows
+        self.auto_msa_rows = auto_msa_rows
 
     @property
     def device(self) -> torch.device:
@@ -187,9 +220,19 @@ class _InferenceModel(nn.Module):
         """Compute the sequence-trunk embeddings for a system."""
         if msa is None:
             raise ValueError("msa is required for single-device embedding.")
-        if self.max_msa_rows is not None:
+        max_rows = self.max_msa_rows
+        if max_rows is None and self.auto_msa_rows:
+            num_tokens = _approx_num_tokens(system)
+            max_rows = low_memory_msa_rows(num_tokens)
+            logger.info(
+                "Low-memory mode: using at most %d MSA rows for about %d tokens. "
+                "Set max_msa_rows (--max-msa-rows) to change this.",
+                max_rows,
+                num_tokens,
+            )
+        if max_rows is not None:
             # Same convention as ColabFold's MAX_SEQS cut: keep the first rows.
-            msa = msa[: self.max_msa_rows]
+            msa = msa[:max_rows]
         cache_metadata = None
         if self.embedding_cache_dir is not None:
             cache_metadata = entry_metadata(
@@ -322,7 +365,9 @@ def load_model_for_inference(
     """Load an EMA score model with fixed inference settings.
 
     ``low_memory`` applies :data:`LOW_MEMORY_CONFIG_OVERRIDES` (chunked transitions and
-    pair-weighted averaging). Results match the default path up to float reordering.
+    pair-weighted averaging), which matches the default path up to float reordering.
+    Unless ``max_msa_rows`` is given, it also caps the MSA depth from the system size
+    (see ``low_memory_msa_rows``), which changes results for deep alignments.
     """
     if compile_denoiser and (device.type != "cuda"):
         raise ValueError("compile_denoiser requires a CUDA device.")
@@ -356,6 +401,7 @@ def load_model_for_inference(
             embedding_cache_dir=embedding_cache_dir if fingerprint else None,
             matmul_precision=matmul_precision,
             max_msa_rows=max_msa_rows,
+            auto_msa_rows=low_memory,
         )
         .eval()
         .requires_grad_(False)
@@ -477,10 +523,11 @@ def load_model(
             float32 matmuls), so ``None`` is effectively higher precision than ``"high"``.
             Embedding and static-context computation are unaffected. Ignored without CUDA.
         low_memory: Chunk transitions and pair-weighted averaging to cut peak memory
-            (see ``LOW_MEMORY_CONFIG_OVERRIDES``). ``None`` turns it on for MPS and for
-            CPU on macOS (see ``default_low_memory``).
-        max_msa_rows: Keep only the first this many MSA rows before embedding, or
-            ``None`` for the full alignment (up to 4092 rows from ColabFold).
+            (see ``LOW_MEMORY_CONFIG_OVERRIDES``), and cap the MSA depth from the system
+            size unless ``max_msa_rows`` is given (see ``low_memory_msa_rows``). ``None``
+            turns it on for MPS and for CPU on macOS (see ``default_low_memory``).
+        max_msa_rows: Keep only the first this many MSA rows before embedding. ``None``
+            keeps the full alignment, or the low-memory cap when ``low_memory`` is on.
 
     Returns:
         Loaded model ready for embedding and sampling.

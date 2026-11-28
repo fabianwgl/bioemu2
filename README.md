@@ -36,6 +36,9 @@ Key features include:
 ## System requirements
 
 BioEmu2 requires Linux and an NVIDIA GPU; macOS and Windows are not supported.
+This fork also runs on macOS with Apple Silicon, on the CPU or the GPU
+(`--device mps`). That port is not supported upstream: see
+[Run on macOS](docs/macos.md).
 The `cuda` extra installs CUDA 13 cuEquivariance, which requires compute
 capability 7.5 or newer, such as NVIDIA T4, A100, RTX A6000, L40S, H100, and B200
 ([CUDA 13 release notes](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html#deprecated-architectures)).
@@ -232,6 +235,7 @@ See [use multiple sequence alignments](docs/msa.md) for local-file loading,
 - [Steer sampling](docs/steering.md) towards structures with desired properties.
 - [Define steering potentials](docs/potentials.md) that encode the properties you want to favour.
 - [Sample large structures](docs/context-parallel-sampling.md) across multiple GPUs with context parallelism.
+- [Run on macOS](docs/macos.md) with Apple Silicon, on the CPU or the GPU.
 
 ## Notebook quickstart
 

@@ -19,6 +19,7 @@ from tests.context_parallel.helpers import (
     assert_replicate_values_against_rank0,
     gather_n_assert_parity_at_rank0,
     randomize_params,
+    requires_triton,
     spawn_cp_test,
     spawn_cpu_cp_test,
 )
@@ -83,6 +84,7 @@ def test_outer_product_mean_parity(dtype: torch.dtype) -> None:
     spawn_cp_test(partial(_outer_product_mean_parity, dtype=dtype))
 
 
+@requires_triton
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
 def test_outer_product_mean_parity_cpu(dtype: torch.dtype) -> None:
     spawn_cpu_cp_test(partial(_outer_product_mean_parity, dtype=dtype))
