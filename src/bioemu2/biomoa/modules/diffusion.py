@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 from einops import rearrange
 from torch import Tensor, nn
 
@@ -22,6 +23,7 @@ from bioemu2.biomoa.modules.transformer import (
 from bioemu2.biomoa.ops.atom_token_ops import (
     broadcast_tokens_to_atoms,
     gather_center_tokens_from_atomic,
+    gather_rows,
 )
 from bioemu2.biomoa.ops.transition import Transition
 from bioemu2.biomoa.utils import LinearNoBias
@@ -50,6 +52,10 @@ class StaticContext:
             ``True`` means the corresponding sample uses ``coords_cond``.
         dt: Time lag between ``coords_cond`` and the target, shape ``(B, 1)`` or
             ``(B, multiplicity)``.
+        token_pair_bias: Optional per-layer token attention bias projected from ``z``,
+            each ``(B, heads, N_token, N_token)``. Set by the inference fast path.
+        atom_pair_bias: Optional per-layer atom attention bias projected from the atom pair
+            representation, each ``(B, NW, heads, W, H)``. Set by the inference fast path.
     """
 
     z: Tensor
@@ -63,6 +69,8 @@ class StaticContext:
     coords_cond: Tensor | None
     is_dynamics_conditioned: Tensor | None
     dt: Tensor | None
+    token_pair_bias: tuple[Tensor, ...] | None = None
+    atom_pair_bias: tuple[Tensor, ...] | None = None
 
 
 class DualStreamDiffusionModule(nn.Module):
@@ -195,6 +203,17 @@ class DualStreamDiffusionModule(nn.Module):
 
         self.readout = ReadoutSuperposition(atom_s=atom_s, token_s=a_s)
 
+        # Inference fast path (eval mode only). It gives the same result as the plain path up
+        # to floating-point rounding, and skips work that a sampling run otherwise repeats:
+        #   - the pair attention biases do not change between denoising steps, so
+        #     ``compute_static_context`` projects them once;
+        #   - the conditioning MLPs get the same input for every atom of a token, so they run
+        #     once per token;
+        #   - samples denoised at one noise level share the conditioning, so it is computed
+        #     once per structure.
+        # Set to False to run the plain path (the reference in the tests).
+        self.fast_inference = True
+
     def compute_static_context(
         self,
         s_trunk: Tensor,
@@ -227,6 +246,15 @@ class DualStreamDiffusionModule(nn.Module):
             )
         )
 
+        token_pair_bias: tuple[Tensor, ...] | None = None
+        atom_pair_bias: tuple[Tensor, ...] | None = None
+        if self.fast_inference and not self.training:
+            # z and the atom pair representation stay fixed for the whole sampling run, and so
+            # do the attention biases that every layer projects from them.
+            biases = [layer.pair_biases(z, atom_encoder_context.p) for layer in self.layers]
+            token_pair_bias = tuple(token_bias for token_bias, _ in biases)
+            atom_pair_bias = tuple(atom_bias for _, atom_bias in biases)
+
         atom_pad_mask = feats["atom_pad_mask"]
         token_pad_mask = feats["token_pad_mask"]
         atom_to_token_ids = feats["token_idx_at_atom"]
@@ -243,7 +271,28 @@ class DualStreamDiffusionModule(nn.Module):
             coords_cond=feats.get("coords_cond"),
             is_dynamics_conditioned=feats.get("is_dynamics_conditioned"),
             dt=feats.get("dt"),
+            token_pair_bias=token_pair_bias,
+            atom_pair_bias=atom_pair_bias,
         )
+
+    def _conditioning_is_shared(
+        self, context: StaticContext, times: Tensor, multiplicity: int
+    ) -> bool:
+        """Whether the ``multiplicity`` samples of each structure get the same conditioning.
+
+        The conditioning depends on the noise level and, with dynamics conditioning, on the
+        time lag and its gate, but not on the coordinates. A sampler denoises a batch at one
+        noise level, so the conditioning is then the same for every sample. Gradients with
+        respect to per-sample noise levels (FKC guidance) need the per-sample path.
+        """
+        if multiplicity == 1 or times.requires_grad:
+            return False
+        if self.use_dynamics_conditioning:
+            assert context.dt is not None and context.is_dynamics_conditioned is not None
+            if context.dt.shape[1] != 1 or context.is_dynamics_conditioned.shape[1] != 1:
+                return False
+        per_structure = times.view(-1, multiplicity)
+        return bool((per_structure == per_structure[:, :1]).all())
 
     def denoise(
         self,
@@ -260,23 +309,33 @@ class DualStreamDiffusionModule(nn.Module):
         atom_mask = context.atom_mask.repeat_interleave(multiplicity, 0)
         r_noisy = r_noisy.masked_fill(~atom_mask[:, :, None], 0.0)
 
+        fast = self.fast_inference and not self.training
+        token_pair_bias = context.token_pair_bias if fast else None
+        atom_pair_bias = context.atom_pair_bias if fast else None
+        fast = token_pair_bias is not None and atom_pair_bias is not None
+        # Number of conditioning copies per structure: one when all its samples share it.
+        cond_multiplicity = multiplicity
+        if fast and self._conditioning_is_shared(context, times, multiplicity):
+            cond_multiplicity = 1
+            times = times.view(-1, multiplicity)[:, 0]
+
         # Combine trunk singles with representations build from the input features
         dt = None
         is_dynamics_conditioned = None
         if self.use_dynamics_conditioning:
             assert context.dt is not None and context.is_dynamics_conditioned is not None
-            dt = context.dt.expand(-1, multiplicity).reshape(-1, 1)
+            dt = context.dt.expand(-1, cond_multiplicity).reshape(-1, 1)
             is_dynamics_conditioned = context.is_dynamics_conditioned.expand(
-                -1, multiplicity
+                -1, cond_multiplicity
             ).reshape(-1, 1)
 
         c, _ = self.single_conditioner(
             times=times,
-            s_trunk=s_trunk.repeat_interleave(multiplicity, 0),
-            s_inputs=s_inputs.repeat_interleave(multiplicity, 0),
+            s_trunk=s_trunk.repeat_interleave(cond_multiplicity, 0),
+            s_inputs=s_inputs.repeat_interleave(cond_multiplicity, 0),
             dt=dt,
             is_dynamics_conditioned=is_dynamics_conditioned,
-        )  # (B * multiplicity, N_token, a_s)
+        )  # (B * cond_multiplicity, N_token, a_s)
 
         coords_cond = context.coords_cond
         is_dynamics_conditioned = context.is_dynamics_conditioned
@@ -304,7 +363,7 @@ class DualStreamDiffusionModule(nn.Module):
         )  # (B * multiplicity, N_token, 3)
         a = a + self.r_token_to_a(r_noisy_token)  # (B * multiplicity, N_token, a_s)
 
-        for layer in self.layers:
+        for i, layer in enumerate(self.layers):
             a, q = layer(
                 a,
                 context.z,
@@ -317,6 +376,9 @@ class DualStreamDiffusionModule(nn.Module):
                 context.is_padded_atom,
                 context.token_center_atom_index,
                 multiplicity,
+                token_pair_bias=None if token_pair_bias is None else token_pair_bias[i],
+                atom_pair_bias=None if atom_pair_bias is None else atom_pair_bias[i],
+                token_level_conditioning=fast,
             )
 
         r_update = self.readout(
@@ -649,13 +711,15 @@ class DualStreamCoupling(nn.Module):
         self,
         s: torch.Tensor,  # (B * M, T, a_s)
         q: torch.Tensor,  # (B * M, N, atom_s)
-        c: torch.Tensor,  # (B * M, T, a_s) token conditioning
-        c_to_q: torch.Tensor,  # (B * M, N, a_s) atom-broadcast conditioning
+        c: torch.Tensor | None,  # (B * M, T, a_s) token conditioning
+        c_to_q: torch.Tensor | None,  # (B * M, N, a_s) atom-broadcast conditioning
         atom_to_token_ids: torch.Tensor,  # (B, N)
         is_padded_atom: torch.Tensor,  # (B, N) bool
         token_center_atom_index: torch.Tensor,  # (B, T)
         token_pad_mask: torch.Tensor,  # (B, T)
         multiplicity: int = 1,
+        q_cond: torch.Tensor | None = None,  # ``q_coupling_cond(c_to_q)``, if precomputed
+        s_cond: torch.Tensor | None = None,  # ``s_coupling_cond(c)``, if precomputed
     ) -> tuple[Tensor, Tensor]:
         """Apply both cross-stream coupling transitions and return updated ``(s, q)``.
 
@@ -669,6 +733,10 @@ class DualStreamCoupling(nn.Module):
             token_center_atom_index: Center atom index per token, ``(B, T)``.
             token_pad_mask: Token validity mask, ``(B, T)``.
             multiplicity: Number of noise replicates per batch element.
+            q_cond: Optional output of ``q_coupling_cond`` per atom, broadcastable to
+                ``(B * multiplicity, N, 3 * atom_s + 2 * a_s)``. Replaces ``c_to_q``.
+            s_cond: Optional output of ``s_coupling_cond`` per token, broadcastable to
+                ``(B * multiplicity, T, 3 * a_s + 2 * atom_s)``. Replaces ``c``.
 
         Returns:
             Updated ``(s, q)`` activations.
@@ -676,14 +744,21 @@ class DualStreamCoupling(nn.Module):
         atom_s = q.shape[-1]
         a_s = s.shape[-1]
 
+        if q_cond is None:
+            assert c_to_q is not None, "Either c_to_q or q_cond is required."
+            q_cond = self.q_coupling_cond(c_to_q)
+        if s_cond is None:
+            assert c is not None, "Either c or s_cond is required."
+            s_cond = self.s_coupling_cond(c)
+
         alpha3_q, beta3_q, gamma3_q = torch.split(
-            self.q_coupling_cond(c_to_q),
+            q_cond,
             split_size_or_sections=[a_s + atom_s, a_s + atom_s, atom_s],
             dim=-1,
         )  # 2 x (B * multiplicity, N, a_s + atom_s), (B * multiplicity, N, atom_s)
 
         alpha3_s, beta3_s, gamma3_s = torch.split(
-            self.s_coupling_cond(c),
+            s_cond,
             split_size_or_sections=[a_s + atom_s, a_s + atom_s, a_s],
             dim=-1,
         )
@@ -792,6 +867,9 @@ class DualStreamDiffusionLayer(nn.Module):
         is_padded_atom: torch.Tensor,  # (B, N) bool
         token_center_atom_index: torch.Tensor,  # (B, T)
         multiplicity: int = 1,
+        token_pair_bias: torch.Tensor | None = None,  # (B, heads, T, T)
+        atom_pair_bias: torch.Tensor | None = None,  # (B, NW, heads, W, H)
+        token_level_conditioning: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Run one dual-stream block.
 
@@ -807,6 +885,12 @@ class DualStreamDiffusionLayer(nn.Module):
             is_padded_atom: True for padded (invalid) atoms, ``(B, N)``.
             token_center_atom_index: Center atom index per token, ``(B, T)``.
             multiplicity: Number of noise replicates per batch element.
+            token_pair_bias: Optional token attention bias from ``pair_biases``.
+            atom_pair_bias: Optional atom attention bias from ``pair_biases``.
+            token_level_conditioning: Run the conditioning MLPs once per token and gather
+                their outputs onto the atoms, instead of once per atom. The result is the
+                same up to floating-point rounding. ``c`` may then also have batch size
+                ``B`` when all samples of a structure share it.
 
         Returns:
             Updated ``(s, q)`` activations.
@@ -823,6 +907,23 @@ class DualStreamDiffusionLayer(nn.Module):
             f"Expected q batch size to be `B x multiplicity = ({B * multiplicity})`, received {q.shape[0]} for {B = } and {multiplicity = }"
         )
 
+        if token_level_conditioning:
+            return self._forward_token_level_conditioning(
+                s,
+                z,
+                q,
+                p,
+                c,
+                atom_mask,
+                token_pad_mask,
+                atom_to_token_ids,
+                is_padded_atom,
+                token_center_atom_index,
+                multiplicity,
+                token_pair_bias,
+                atom_pair_bias,
+            )
+
         # broadcast_tokens_to_atoms is a precision-agnostic gather; no float32 guard needed.
         c_to_q = broadcast_tokens_to_atoms(
             c, atom_to_token_ids, is_padded_atom, multiplicity
@@ -835,6 +936,7 @@ class DualStreamDiffusionLayer(nn.Module):
             c_to_q,
             mask=atom_mask,
             multiplicity=multiplicity,
+            pair_bias=atom_pair_bias,
         )  # (B * multiplicity, N, atom_s)
 
         # Residual stream for coarse tokens.
@@ -848,6 +950,7 @@ class DualStreamDiffusionLayer(nn.Module):
             c,
             mask=token_mask,
             multiplicity=multiplicity,
+            pair_bias=token_pair_bias,
         )  # (B * multiplicity, N_token, a_s)
 
         # Coupling transitions.
@@ -864,3 +967,86 @@ class DualStreamDiffusionLayer(nn.Module):
         )
 
         return s, q
+
+    def pair_biases(self, z: torch.Tensor, p: torch.Tensor) -> tuple[Tensor, Tensor]:
+        """Project the pair tensors to this layer's ``(token, atom)`` attention biases.
+
+        Both depend only on ``z`` and ``p``, which do not change during sampling, so the
+        results can be reused for every denoising step via ``forward``'s
+        ``token_pair_bias`` and ``atom_pair_bias``.
+        """
+        return self.token_block.pair_bias(z), self.atom_block.pair_bias(p)
+
+    def _forward_token_level_conditioning(
+        self,
+        s: torch.Tensor,  # (B * M, T, a_s)
+        z: torch.Tensor,  # (B, T, T, a_z)
+        q: torch.Tensor,  # (B * M, N, atom_s)
+        p: torch.Tensor,  # (B, NW, W, H, atom_z)
+        c: torch.Tensor,  # (B * Mc, T, a_s) with Mc = M, or Mc = 1 when samples share it
+        atom_mask: torch.Tensor,  # (B, N)
+        token_pad_mask: torch.Tensor,  # (B, T)
+        atom_to_token_ids: torch.Tensor,  # (B, N)
+        is_padded_atom: torch.Tensor,  # (B, N) bool
+        token_center_atom_index: torch.Tensor,  # (B, T)
+        multiplicity: int,
+        token_pair_bias: torch.Tensor | None,
+        atom_pair_bias: torch.Tensor | None,
+    ) -> tuple[Tensor, Tensor]:
+        """``forward`` with the conditioning MLPs evaluated per token instead of per atom.
+
+        ``forward`` broadcasts ``c`` to the atoms and then runs two conditioning MLPs
+        (``LayerNorm -> SiLU -> Linear``) on every atom row. All atoms of a token carry the
+        same row, and each MLP maps one row at a time, so running the MLPs on the token rows
+        and gathering the outputs gives the same values with about ``N / T`` times fewer
+        operations. Padding atoms read an all-zero row of ``c`` in ``forward``; that row is
+        appended here so they get the same output.
+        """
+        B, T = token_pad_mask.shape
+        cond_multiplicity = c.shape[0] // B
+
+        def per_sample(cond: Tensor) -> Tensor:
+            """Make ``(B * Mc, ...)`` conditioning broadcast against ``(B * M, ...)``."""
+            if cond_multiplicity == multiplicity or B == 1:
+                return cond  # same batch size, or a leading 1 that broadcasts
+            return cond.repeat_interleave(multiplicity, 0)
+
+        c_rows = F.pad(c, (0, 0, 0, 1))  # (B * Mc, T + 1, a_s); row T is the zero row
+        row_of_atom = atom_to_token_ids.masked_fill(is_padded_atom, T)  # (B, N)
+
+        def to_atoms(per_row: Tensor) -> Tensor:
+            return per_sample(gather_rows(per_row, row_of_atom, cond_multiplicity))
+
+        q = self.atom_block(
+            q,
+            p,
+            None,
+            mask=atom_mask,
+            multiplicity=multiplicity,
+            cond=to_atoms(self.atom_block.transformer_layer.cond(c_rows)),
+            pair_bias=atom_pair_bias,
+        )  # (B * multiplicity, N, atom_s)
+
+        s = self.token_block(
+            s,
+            z,
+            None,
+            mask=token_pad_mask,
+            multiplicity=multiplicity,
+            cond=per_sample(self.token_block.cond(c)),
+            pair_bias=token_pair_bias,
+        )  # (B * multiplicity, N_token, a_s)
+
+        return self.coupling(
+            s,
+            q,
+            None,
+            None,
+            atom_to_token_ids,
+            is_padded_atom,
+            token_center_atom_index,
+            token_pad_mask,
+            multiplicity,
+            q_cond=to_atoms(self.coupling.q_coupling_cond(c_rows)),
+            s_cond=per_sample(self.coupling.s_coupling_cond(c)),
+        )

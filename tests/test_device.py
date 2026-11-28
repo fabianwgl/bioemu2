@@ -305,6 +305,39 @@ def test_mps_sampling_end_to_end(
     np.testing.assert_allclose(second.xyz, first.xyz, rtol=0, atol=1e-5)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=pytest.mark.mps)])
+@pytest.mark.parametrize("sampler", ["edm", "edm_fkc"])
+def test_fast_inference_matches_plain_path(
+    tiny_checkpoint: Path, monkeypatch: pytest.MonkeyPatch, device: str, sampler: SamplerPreset
+) -> None:
+    # The denoiser's inference fast path only skips repeated work. edm_fkc also takes
+    # gradients through the denoiser with respect to the coordinates and the noise level.
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("Requires the MPS backend (Apple Silicon)")
+    monkeypatch.setattr(sampling_api, "get_msa", lambda system: DEEP_MSA)
+    model = load_model(checkpoint_path=tiny_checkpoint, device=device)
+    structure_module = model.score_model.structure_module  # type: ignore[attr-defined]
+    assert structure_module.fast_inference
+
+    def sample() -> np.ndarray:
+        return sample_equilibrium(
+            SYSTEM,
+            model=model,
+            num_samples=2,
+            batch_size=2,
+            num_steps=4,
+            sampler=sampler,
+            seed=11,
+            progress=False,
+        ).xyz
+
+    fast = sample()
+    structure_module.fast_inference = False
+    plain = sample()
+    assert np.isfinite(fast).all()
+    np.testing.assert_allclose(fast, plain, rtol=0, atol=1e-4)  # nanometers
+
+
 @pytest.mark.mps
 @pytest.mark.parametrize("sampler", ["edm", "edm_gd", "edm_fk", "edm_fkc"])
 def test_mps_sampler_presets(

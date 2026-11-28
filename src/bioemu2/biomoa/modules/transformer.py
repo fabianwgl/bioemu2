@@ -120,6 +120,7 @@ class AttentionLayer(nn.Module):
         pairs: Tensor,  # full: (B, T, T, dim_pairwise) | windowed: (B, NW, W, H, dim_pairwise)
         mask: Tensor | None = None,  # full: (B, T) | windowed: (B * NW, W)
         multiplicity: int = 1,
+        pair_bias: Tensor | None = None,  # ``pair_bias_attn.pair_bias(pairs)``, if precomputed
     ) -> Tensor:  # same shape as tokens
         """Apply attention with pair bias.
 
@@ -131,6 +132,7 @@ class AttentionLayer(nn.Module):
                 ``AttentionPairBias`` gathers the key window itself.
             mask: Validity mask (1 valid, 0 padded), ``(B, T)`` full or ``(B * NW, W)`` windowed.
             multiplicity: Number of noise replicates per batch element (M).
+            pair_bias: Optional attention bias already projected from ``pairs``.
 
         Returns:
             Updated single representation, same shape as ``tokens``.
@@ -140,6 +142,7 @@ class AttentionLayer(nn.Module):
             z=pairs,
             mask=mask,
             multiplicity=multiplicity,
+            z_bias=pair_bias,
         )
 
         return s
@@ -178,12 +181,22 @@ class SlidingWindowAttentionLayer(nn.Module):
             window_keys=attn_window_keys,
         )
 
+    def pair_bias(self, pairs: Tensor) -> Tensor:  # -> (B, NW, heads, W, H)
+        """Project the atom pair representation to the attention bias, for reuse across calls.
+
+        Accepts the same two layouts of ``pairs`` as ``forward``.
+        """
+        W, H = self.attn_window_queries, self.attn_window_keys
+        pairs = pairs.view((pairs.shape[0], -1, W, H, pairs.shape[-1]))  # (B, NW, W, H, atom_z)
+        return self.attention_layer.pair_bias_attn.pair_bias(pairs)
+
     def forward(
         self,
         tokens: Tensor,  # (B * M, N, atom_s)
         pairs: Tensor,  # pre-windowed (B, NW, W, H, atom_z), or flat (B, N, H, atom_z)
         mask: Tensor | None = None,  # (B, N)
         multiplicity: int = 1,
+        pair_bias: Tensor | None = None,  # ``self.pair_bias(pairs)``, if precomputed
     ) -> Tensor:  # (B * M, N, atom_s)
         """Apply windowed attention with pair bias over atoms.
 
@@ -194,6 +207,7 @@ class SlidingWindowAttentionLayer(nn.Module):
                 ``(B, N, H, atom_z)``; both fold to ``(B, NW, W, H, atom_z)``.
             mask: Atom validity mask (1 valid, 0 padded), ``(B, N)``.
             multiplicity: Number of noise replicates per batch element (M).
+            pair_bias: Optional attention bias already projected from ``pairs``.
 
         Returns:
             Updated atom single representation, ``(B * M, N, atom_s)``.
@@ -221,6 +235,7 @@ class SlidingWindowAttentionLayer(nn.Module):
             pairs=pairs,
             mask=mask,
             multiplicity=multiplicity,
+            pair_bias=pair_bias,
         )
 
         tokens = tokens.view((B, NW * W, D))  # (B * multiplicity, N, atom_s)
@@ -314,13 +329,26 @@ class ConditionedTransformerLayer(nn.Module):
             use_norm=False,
         )
 
+    def pair_bias(self, pairs: Tensor) -> Tensor:
+        """Project ``pairs`` to this layer's attention bias, for ``forward``'s ``pair_bias``.
+
+        The bias depends only on ``pairs``, so a caller that keeps ``pairs`` fixed over many
+        calls (every denoising step) can compute it once.
+        """
+        if isinstance(self.attention, SlidingWindowAttentionLayer):
+            return self.attention.pair_bias(pairs)
+        assert isinstance(self.attention, AttentionLayer)
+        return self.attention.pair_bias_attn.pair_bias(pairs)
+
     def forward(
         self,
         x: Tensor,  # full: (B * M, T, dim) | windowed: (B * M, N, dim)
         pairs: Tensor,  # full: (B, T, T, dim_pairwise) | windowed: (B, NW, W, H, dim_pairwise)
-        c: Tensor,  # full: (B * M, T, dim_cond) | windowed: (B * M, N, dim_cond)
+        c: Tensor | None,  # full: (B * M, T, dim_cond) | windowed: (B * M, N, dim_cond)
         mask: Tensor | None = None,  # full: (B, T) | windowed: (B, N)
         multiplicity: int = 1,
+        cond: Tensor | None = None,  # ``self.cond(c)``, if precomputed; broadcastable to x
+        pair_bias: Tensor | None = None,  # attention bias of ``pairs``, if precomputed
     ) -> Tensor:  # same shape as x
         """Produce the conditioned vectors from ``c`` then apply attention and transition.
 
@@ -333,18 +361,25 @@ class ConditionedTransformerLayer(nn.Module):
             mask: Validity mask, ``(B, T)`` full or ``(B, N)`` windowed; folds to
                 ``(B * NW, W)`` inside windowed attention.
             multiplicity: Number of noise replicates per batch element (M).
+            cond: Optional conditioning vectors, the output of ``self.cond`` with shape
+                ``(..., 6 * dim)`` broadcastable to ``x``. When given, ``c`` is not used.
+                The diffusion module passes it to evaluate ``self.cond`` once per token
+                instead of once per atom.
+            pair_bias: Optional attention bias already projected from ``pairs``.
 
         Returns:
             Updated single representation, same shape as ``x``.
         """
-        attn_alpha, attn_beta, attn_gamma, mlp_alpha, mlp_beta, mlp_gamma = self.cond(c).chunk(
-            6, dim=-1
-        )
+        if cond is None:
+            assert c is not None, "Either c or cond is required."
+            cond = self.cond(c)
+        attn_alpha, attn_beta, attn_gamma, mlp_alpha, mlp_beta, mlp_gamma = cond.chunk(6, dim=-1)
         h = self.attention(
             tokens=self.lns_scale * ada_ln(x, attn_alpha, attn_beta),
             pairs=pairs,
             mask=mask,
             multiplicity=multiplicity,
+            pair_bias=pair_bias,
         )
         x = x + ada_scale(h, attn_gamma)
 
@@ -387,13 +422,19 @@ class ConditionedSlidingWindowTransformerLayer(nn.Module):
             window_keys=window_keys,
         )
 
+    def pair_bias(self, pairs: Tensor) -> Tensor:
+        """Project ``pairs`` to the wrapped layer's attention bias (see its ``pair_bias``)."""
+        return self.transformer_layer.pair_bias(pairs)
+
     def forward(
         self,
         x: Tensor,  # (B * M, N, dim)
         pairs: Tensor,  # pre-windowed (B, NW, W, H, dim_pairwise)
-        c: Tensor,  # (B * M, N, dim_cond)
+        c: Tensor | None,  # (B * M, N, dim_cond)
         mask: Tensor | None = None,  # (B, N)
         multiplicity: int = 1,
+        cond: Tensor | None = None,  # precomputed conditioning vectors, see the wrapped layer
+        pair_bias: Tensor | None = None,  # precomputed attention bias, see the wrapped layer
     ) -> Tensor:  # (B * M, N, dim)
         """Delegate to the underlying windowed :class:`ConditionedTransformerLayer`.
 
@@ -403,8 +444,12 @@ class ConditionedSlidingWindowTransformerLayer(nn.Module):
             c: Conditioning activations, ``(B * M, N, dim_cond)``. Drives adaLN, never windowed.
             mask: Atom validity mask (1 valid, 0 padded), ``(B, N)``.
             multiplicity: Number of noise replicates per batch element (M).
+            cond: Optional precomputed conditioning vectors; replaces ``c``.
+            pair_bias: Optional attention bias already projected from ``pairs``.
 
         Returns:
             Updated atom single representation, ``(B * M, N, dim)``.
         """
-        return self.transformer_layer(x, pairs, c, mask=mask, multiplicity=multiplicity)
+        return self.transformer_layer(
+            x, pairs, c, mask=mask, multiplicity=multiplicity, cond=cond, pair_bias=pair_bias
+        )

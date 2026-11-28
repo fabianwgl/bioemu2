@@ -878,3 +878,201 @@ class TestBatchMultiplicityParity:
         assert score_batched.shape == score_ref.shape == (B * M, N_atoms, 3)
         assert score_batched.abs().max().item() > 0, "output is trivially zero"
         torch.testing.assert_close(score_batched, score_ref, atol=1e-5, rtol=1e-5)
+
+
+# Inference fast path
+
+
+def _randomize_parameters(module: torch.nn.Module) -> None:
+    """Give every parameter a non-trivial value.
+
+    Fresh modules zero-initialize several output projections, which would hide a difference
+    between two code paths.
+    """
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for parameter in module.parameters():
+            parameter.copy_(0.3 * torch.randn(parameter.shape, generator=generator))
+
+
+def _fast_path_case(
+    real_feats: dict[str, torch.Tensor],
+    N_atoms: int,
+    N_token: int,
+    B: int,
+    M: int,
+    *,
+    dynamics: bool,
+    shared_times: bool,
+) -> tuple[DualStreamDiffusionModule, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    torch.manual_seed(0)
+    model = _make_diffusion_module(num_layers=2, use_dynamics_conditioning=dynamics).eval()
+    _randomize_parameters(model)
+    feats = _apply_nontrivial_mask(_repeat_feats(real_feats, B), N_atoms)
+    if dynamics:
+        feats["coords_cond"] = torch.randn(B, N_atoms, 3)
+        feats["is_dynamics_conditioned"] = torch.ones(B, 1, dtype=torch.bool)
+        feats["dt"] = torch.rand(B, 1) + 0.5
+    times = torch.randn(B, 1).expand(B, M) if shared_times else torch.randn(B, M)
+    inputs = {
+        "s_trunk": torch.randn(B, N_token, TOKEN_S),
+        "s_inputs": torch.randn(B, N_token, S_INPUT_DIM),
+        "z_trunk": torch.randn(B, N_token, N_token, TOKEN_Z),
+        "relative_position_encoding": torch.randn(B, N_token, N_token, TOKEN_Z),
+        "r_noisy": torch.randn(B * M, N_atoms, 3),
+        "times": times.reshape(-1).clone(),
+    }
+    return model, feats, inputs
+
+
+def _denoise(
+    model: DualStreamDiffusionModule,
+    feats: dict[str, torch.Tensor],
+    inputs: dict[str, torch.Tensor],
+    M: int,
+    *,
+    fast: bool,
+) -> torch.Tensor:
+    model.fast_inference = fast
+    context = model.compute_static_context(
+        s_trunk=inputs["s_trunk"],
+        z_trunk=inputs["z_trunk"],
+        relative_position_encoding=inputs["relative_position_encoding"],
+        feats=feats,
+    )
+    assert (context.token_pair_bias is not None) == fast
+    assert (context.atom_pair_bias is not None) == fast
+    return model.denoise(
+        context=context,
+        s_inputs=inputs["s_inputs"],
+        s_trunk=inputs["s_trunk"],
+        r_noisy=inputs["r_noisy"],
+        times=inputs["times"],
+        multiplicity=M,
+    )["r_update"]
+
+
+class TestInferenceFastPath:
+    """``fast_inference`` skips repeated work without changing the result."""
+
+    @pytest.mark.parametrize("B", [1, 2], ids=["B1", "B2"])
+    @pytest.mark.parametrize("M", [1, 3], ids=["M1", "M3"])
+    @pytest.mark.parametrize("shared_times", [False, True], ids=["own_times", "shared_times"])
+    @pytest.mark.parametrize("dynamics", [False, True], ids=["plain", "dynamics"])
+    def test_matches_plain_path(
+        self,
+        real_feats: dict[str, torch.Tensor],
+        feats_shapes: dict[str, int],
+        B: int,
+        M: int,
+        shared_times: bool,
+        dynamics: bool,
+    ) -> None:
+        N_atoms, N_token = feats_shapes["N_atoms"], feats_shapes["N_token"]
+        model, feats, inputs = _fast_path_case(
+            real_feats, N_atoms, N_token, B, M, dynamics=dynamics, shared_times=shared_times
+        )
+        with torch.no_grad():
+            expected = _denoise(model, feats, inputs, M, fast=False)
+            actual = _denoise(model, feats, inputs, M, fast=True)
+        assert expected.abs().max().item() > 1e-3, "output is trivially zero"
+        # The samples must differ from each other, or sharing the conditioning proves nothing.
+        if M > 1:
+            assert (expected[0] - expected[1]).abs().max().item() > 1e-3
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+
+    @pytest.mark.parametrize(
+        ("shared_times", "expected_rows"), [(True, 2), (False, 6)], ids=["shared", "own"]
+    )
+    def test_conditioning_computed_once_per_structure_when_shared(
+        self,
+        real_feats: dict[str, torch.Tensor],
+        feats_shapes: dict[str, int],
+        shared_times: bool,
+        expected_rows: int,
+    ) -> None:
+        B, M = 2, 3
+        model, feats, inputs = _fast_path_case(
+            real_feats,
+            feats_shapes["N_atoms"],
+            feats_shapes["N_token"],
+            B,
+            M,
+            dynamics=False,
+            shared_times=shared_times,
+        )
+        rows: list[int] = []
+        handle = model.single_conditioner.register_forward_hook(
+            lambda module, args, kwargs, output: rows.append(kwargs["times"].shape[0]),
+            with_kwargs=True,
+        )
+        with torch.no_grad():
+            _denoise(model, feats, inputs, M, fast=True)
+        handle.remove()
+        assert rows == [expected_rows]
+
+    def test_per_sample_time_gradients_match_plain_path(
+        self, real_feats: dict[str, torch.Tensor], feats_shapes: dict[str, int]
+    ) -> None:
+        """FKC guidance differentiates with respect to each sample's noise level."""
+        B, M = 1, 3
+        model, feats, inputs = _fast_path_case(
+            real_feats,
+            feats_shapes["N_atoms"],
+            feats_shapes["N_token"],
+            B,
+            M,
+            dynamics=False,
+            shared_times=True,
+        )
+        gradients = []
+        for fast in (False, True):
+            times = inputs["times"].clone().requires_grad_(True)
+            r_noisy = inputs["r_noisy"].clone().requires_grad_(True)
+            out = _denoise(
+                model, feats, {**inputs, "times": times, "r_noisy": r_noisy}, M, fast=fast
+            )
+            gradients.append(torch.autograd.grad(out.square().sum(), (times, r_noisy)))
+        (time_ref, coord_ref), (time_fast, coord_fast) = gradients
+        assert time_ref.abs().min().item() > 0, "every sample needs its own time gradient"
+        torch.testing.assert_close(time_fast, time_ref, rtol=1e-4, atol=1e-6)
+        torch.testing.assert_close(coord_fast, coord_ref, rtol=1e-4, atol=1e-6)
+
+    def test_training_mode_uses_plain_path(
+        self, real_feats: dict[str, torch.Tensor], feats_shapes: dict[str, int]
+    ) -> None:
+        model = _make_diffusion_module().train()
+        inputs = _build_diffusion_module_inputs(real_feats, feats_shapes)
+        context = model.compute_static_context(
+            s_trunk=inputs["s_trunk"],
+            z_trunk=inputs["z_trunk"],
+            relative_position_encoding=inputs["relative_position_encoding"],
+            feats=real_feats,
+        )
+        assert model.fast_inference
+        assert context.token_pair_bias is None and context.atom_pair_bias is None
+
+    def test_pair_biases_are_per_layer(
+        self, real_feats: dict[str, torch.Tensor], feats_shapes: dict[str, int]
+    ) -> None:
+        B, N_atoms, N_token = feats_shapes["B"], feats_shapes["N_atoms"], feats_shapes["N_token"]
+        model = _make_diffusion_module(num_layers=2).eval()
+        inputs = _build_diffusion_module_inputs(real_feats, feats_shapes)
+        context = model.compute_static_context(
+            s_trunk=inputs["s_trunk"],
+            z_trunk=inputs["z_trunk"],
+            relative_position_encoding=inputs["relative_position_encoding"],
+            feats=real_feats,
+        )
+        assert context.token_pair_bias is not None and context.atom_pair_bias is not None
+        assert len(context.token_pair_bias) == len(context.atom_pair_bias) == 2
+        num_windows = N_atoms // ATOMS_PER_WINDOW_QUERIES
+        for token_bias, atom_bias in zip(context.token_pair_bias, context.atom_pair_bias):
+            assert token_bias.shape == (B, 2, N_token, N_token)
+            assert atom_bias.shape == (
+                B,
+                num_windows,
+                2,
+                ATOMS_PER_WINDOW_QUERIES,
+                ATOMS_PER_WINDOW_KEYS,
+            )

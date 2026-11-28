@@ -125,12 +125,21 @@ class AttentionPairBias(nn.Module):
             ]  # [n_heads, c_z, 1, 1]
             return F.conv2d(z, weight)  # [B, H, N, N]
 
+    def pair_bias(self, z: Tensor) -> Tensor:  # [B, N, N, c_z] -> [B, H, N, N]
+        """Project pair features to the per-head attention bias.
+
+        The result depends only on ``z``. A caller that reuses the same ``z`` for many calls
+        (every denoising step) can compute it once and pass it to ``forward`` as ``z_bias``.
+        """
+        return self._proj_z_fused(z).contiguous()
+
     def forward(
         self,
         s: Tensor,  # [B*M, N, c_s]
         z: Tensor,  # [B, N, N, c_z]
         mask: Tensor,  # [B, N] bool
         multiplicity: int = 1,
+        z_bias: Tensor | None = None,  # [B, H, N, N] from ``pair_bias(z)``
     ) -> Tensor:  # [B*M, N, c_s]
         """
         Args:
@@ -138,6 +147,7 @@ class AttentionPairBias(nn.Module):
             z: pair features, shape ``[B, N, N, c_z]``
             mask: boolean mask for valid tokens, shape ``[B, N]``.
             multiplicity: number of copies of each sequence in the batch (M).
+            z_bias: optional precomputed ``pair_bias(z)``; skips the projection of ``z``.
 
         Returns:
             Updated single representation, shape ``[B*M, N, c_s]``.
@@ -160,7 +170,7 @@ class AttentionPairBias(nn.Module):
         v = v.view(BM, N, self.num_heads, self.head_dim)
         g = self.proj_g(s).sigmoid()
 
-        z_proj = self._proj_z_fused(z)  # [B, H, N, N]
+        z_proj = self._proj_z_fused(z) if z_bias is None else z_bias  # [B, H, N, N]
 
         with torch.autocast("cuda", enabled=False):
             q, k, v = _at_least_float32(q), _at_least_float32(k), _at_least_float32(v)
@@ -274,12 +284,17 @@ class AttentionPairBiasSlidingWindow(AttentionPairBias):
         if zero_init_output:
             nn.init.zeros_(self.proj_o.weight)
 
+    def pair_bias(self, z: Tensor) -> Tensor:  # [B, NW, W, H_keys, c_z] -> [B, NW, H, W, H_keys]
+        """Project windowed pair features to the per-head attention bias (see the base class)."""
+        return self.proj_z(self.norm_z(z)).permute(0, 1, 4, 2, 3).contiguous()
+
     def forward(
         self,
         s: Tensor,  # [B*M*NW, W, c_s]
         z: Tensor,  # [B, NW, W, H_keys, c_z]
         mask: Tensor,  # [B*NW, W] bool (no M axis)
         multiplicity: int = 1,
+        z_bias: Tensor | None = None,  # [B, NW, H, W, H_keys] from ``pair_bias(z)``
     ) -> Tensor:  # [B*M*NW, W, c_s]
         num_heads, head_dim, c_s = self.num_heads, self.head_dim, self.c_s
         M = multiplicity
@@ -316,7 +331,8 @@ class AttentionPairBiasSlidingWindow(AttentionPairBias):
             .reshape(B_NW, H)
         )
 
-        z_bias = self.proj_z(self.norm_z(z)).permute(0, 1, 4, 2, 3)  # [B, NW, num_heads, W, H]
+        if z_bias is None:
+            z_bias = self.proj_z(self.norm_z(z)).permute(0, 1, 4, 2, 3)  # [B, NW, num_heads, W, H]
 
         with torch.autocast("cuda", enabled=False):
             q, k, v = _at_least_float32(q), _at_least_float32(k), _at_least_float32(v)
