@@ -172,8 +172,8 @@ def _speed_options(function: Callable) -> Callable:
             type=click.Choice(DEVICE_CHOICES),
             default="auto",
             show_default=True,
-            help="Inference device. 'auto' uses CUDA when available, otherwise CPU. "
-            "'mps' runs on the Apple Silicon GPU.",
+            help="Inference device. 'auto' uses CUDA when available, then the Apple "
+            "Silicon GPU ('mps'), otherwise the CPU.",
         ),
         click.option(
             "--low-memory/--no-low-memory",

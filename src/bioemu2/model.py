@@ -415,16 +415,20 @@ def resolve_device(device: str | torch.device | None = None) -> torch.device:
     """Turn a device request into a ``torch.device``.
 
     Args:
-        device: ``None`` or ``"auto"`` picks CUDA when available, else CPU.
-            Anything else is passed to ``torch.device``, e.g. ``"cpu"``, ``"mps"``
-            (Apple Silicon GPU) or ``"cuda:1"``.
+        device: ``None`` or ``"auto"`` picks CUDA when available, then the Apple
+            Silicon GPU (MPS), else CPU. Anything else is passed to ``torch.device``,
+            e.g. ``"cpu"``, ``"mps"`` or ``"cuda:1"``.
 
     Raises:
         RuntimeError: If MPS is requested but unavailable. CUDA requests are checked
             by ``_check_cuda_device_supported`` and by PyTorch itself.
     """
     if device is None or str(device) == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
     resolved = torch.device(device)
     if resolved.type == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError(
@@ -509,8 +513,8 @@ def load_model(
         cache_dir: Directory for downloaded Hugging Face checkpoints. Defaults to the
             standard Hugging Face cache, which ``HF_HUB_CACHE`` or ``HF_HOME`` can
             relocate. Not allowed with ``checkpoint_path``.
-        device: Inference device: ``"auto"`` (default; CUDA when available, otherwise
-            CPU), ``"cpu"``, ``"mps"`` (Apple Silicon GPU) or a CUDA device string.
+        device: Inference device: ``"auto"`` (default; CUDA when available, then the
+            Apple Silicon GPU, otherwise CPU), ``"cpu"``, ``"mps"`` or a CUDA device string.
         precision: Inference precision policy.
         compile_denoiser: Compile the denoiser layers with ``torch.compile``. The first
             denoising step compiles them, which takes a few seconds; later steps and

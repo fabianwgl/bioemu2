@@ -78,6 +78,10 @@ def _steric_overlap_penalty(
     # Promote FP16 so eps**2 cannot underflow to zero.
     if coords.dtype == torch.float16:
         coords = coords.float()
+    if index.shape[1] == 0:
+        # No candidate pairs. Besides skipping work, this avoids an MPS failure in the
+        # gradient of relu on an empty tensor ("Placeholder tensor is empty!").
+        return _connected_zero(coords)
     eps = 1e-6  # angstroms
     delta = coords.index_select(-2, i) - coords.index_select(-2, j)  # [B, P, 3]
     distance = torch.sqrt(delta.square().sum(dim=-1) + eps**2)  # [B, P]
@@ -278,6 +282,12 @@ class FeatsPotential(Potential):
                 "Steering potentials require float32 or float64 coordinates; "
                 f"got {coords_angstrom.dtype}."
             )
+        if coords_angstrom.device.type == "mps":
+            # Evaluate on the CPU and move the energies back; both moves are
+            # differentiable. The pair searches build data-dependent shapes and call
+            # torch.isin, which on MPS allocates a values-by-keys comparison (several
+            # GiB for about 1000 atoms). Potentials are cheap next to the denoiser.
+            return self(coords_angstrom.cpu(), t=t).to(coords_angstrom.device)
         parameters = self.compute_parameters(t) or {}
         self.feats = {name: value.to(coords_angstrom.device) for name, value in self.feats.items()}
         # Atom padding is trailing on both sides: truncate (CP pads wider than the

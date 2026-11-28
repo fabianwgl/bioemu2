@@ -12,11 +12,17 @@ from omegaconf import OmegaConf
 from torch.optim.swa_utils import AveragedModel
 
 import bioemu2.model as model_api
+import bioemu2.propagation as propagation_api
 import bioemu2.sampling as sampling_api
-from bioemu2 import cli, load_model, sample_equilibrium
+from bioemu2 import cli, load_model, predict_structure, propagate, sample_equilibrium
 from bioemu2.biomoa.models.score_model import TrunkEmbeddings
 from bioemu2.data_interface import Ligand, Protein, System
 from bioemu2.denoising.rigid_align import weighted_rigid_align
+from bioemu2.denoising.steering.potentials import (
+    IntraChainVDWOverlapPotential,
+    PolymerLocalClashPotential,
+    _steric_overlap_penalty,
+)
 from bioemu2.model import (
     LOW_MEMORY_CONFIG_OVERRIDES,
     InferenceModel,
@@ -27,7 +33,7 @@ from bioemu2.model import (
 )
 from bioemu2.msa.alignment import MSA
 from bioemu2.paths import EXAMPLES_DIR
-from bioemu2.sampling import rng_seed
+from bioemu2.sampling import SamplerPreset, rng_seed
 
 SEQUENCE = "ACDEFGHIK"
 SYSTEM = System(entities=[Protein(sequence=SEQUENCE, asym_ids=["A"])])
@@ -70,8 +76,24 @@ def _sample(
 
 
 @pytest.mark.parametrize("request_", [None, "auto"])
-def test_resolve_device_auto_prefers_cuda_then_cpu(request_: str | None) -> None:
-    expected = "cuda" if torch.cuda.is_available() else "cpu"
+@pytest.mark.parametrize(
+    ("has_cuda", "has_mps", "expected"),
+    [
+        (True, True, "cuda"),
+        (True, False, "cuda"),
+        (False, True, "mps"),
+        (False, False, "cpu"),
+    ],
+)
+def test_resolve_device_auto_prefers_cuda_then_mps_then_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    request_: str | None,
+    has_cuda: bool,
+    has_mps: bool,
+    expected: str,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: has_cuda)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: has_mps)
     assert resolve_device(request_).type == expected
 
 
@@ -269,6 +291,102 @@ def test_mps_sampling_end_to_end(
     assert np.isfinite(first.xyz).all()
     # Same seed on the same device gives the same samples.
     np.testing.assert_allclose(second.xyz, first.xyz, rtol=0, atol=1e-5)
+
+
+@pytest.mark.mps
+@pytest.mark.parametrize("sampler", ["edm", "edm_gd", "edm_fk", "edm_fkc"])
+def test_mps_sampler_presets(
+    tiny_checkpoint: Path,
+    mps_device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+    sampler: SamplerPreset,
+) -> None:
+    # The steered presets differentiate through the potentials and the denoiser.
+    monkeypatch.setattr(sampling_api, "get_msa", lambda system: DEEP_MSA)
+    model = load_model(checkpoint_path=tiny_checkpoint, device=mps_device)
+    samples = sample_equilibrium(
+        SYSTEM,
+        model=model,
+        num_samples=2,
+        batch_size=2,
+        num_steps=3,
+        sampler=sampler,
+        seed=3,
+        progress=False,
+    )
+    assert samples.n_frames == 2
+    assert np.isfinite(samples.xyz).all()
+
+
+@pytest.mark.mps
+def test_mps_predict_structure_and_propagate(
+    tiny_checkpoint: Path, mps_device: torch.device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sampling_api, "get_msa", lambda system: DEEP_MSA)
+    monkeypatch.setattr(propagation_api, "get_msa", lambda system: DEEP_MSA)
+    model = load_model(checkpoint_path=tiny_checkpoint, device=mps_device)
+    start = predict_structure(
+        SYSTEM, model=model, num_samples=2, num_steps=3, seed=1, progress=False
+    )
+    assert start.n_frames == 2
+    assert np.isfinite(start.xyz).all()
+    endpoints = propagate(SYSTEM, model=model, x0=start, lag_time_ns=1.0, seed=1, progress=False)
+    assert endpoints.n_frames == 2
+    assert np.isfinite(endpoints.xyz).all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=pytest.mark.mps)])
+def test_steric_penalty_without_pairs_is_zero_and_differentiable(device: str) -> None:
+    # MPS cannot differentiate relu on an empty tensor, so no pairs must short-circuit.
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("Requires the MPS backend (Apple Silicon)")
+    coords = torch.randn(2, 5, 3, device=device, requires_grad=True)
+    no_pairs = torch.zeros(2, 0, dtype=torch.long, device=device)
+    energy = _steric_overlap_penalty(coords, no_pairs, 1.0)
+    assert energy.shape == (2,)
+    assert torch.count_nonzero(energy) == 0
+    (gradient,) = torch.autograd.grad(energy.sum(), coords)
+    assert torch.count_nonzero(gradient) == 0
+
+    pairs = torch.tensor([[0, 1], [2, 3]], device=device)
+    expected = torch.relu(1.0 - (coords[:, [0, 1]] - coords[:, [2, 3]]).norm(dim=-1)).sum(-1)
+    torch.testing.assert_close(
+        _steric_overlap_penalty(coords, pairs, 1.0), expected, rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.mps
+@pytest.mark.parametrize(
+    ("cls", "parameters"),
+    [
+        (IntraChainVDWOverlapPotential, {"buffer": 0.225}),
+        (PolymerLocalClashPotential, {"minimum_distance": 2.0}),
+    ],
+)
+def test_mps_feats_potential_is_evaluated_on_cpu(
+    mps_device: torch.device, cls: type, parameters: dict[str, float]
+) -> None:
+    # On MPS the pair search (torch.isin) allocates a values-by-keys comparison, so
+    # built-in potentials hop to the CPU and return energies on the caller's device.
+    potential = cls(parameters=parameters)
+    potential.prepare(SYSTEM)
+    torch.manual_seed(5)
+    num_atoms = potential.feats["atom_pad_mask"].shape[1]
+    coords = torch.randn(2, num_atoms, 3)  # crowded on purpose: nonzero clash energy
+
+    cpu_coords = coords.clone().requires_grad_()
+    expected = potential(cpu_coords, t=0.5)
+    (expected_gradient,) = torch.autograd.grad(expected.sum(), cpu_coords)
+    assert torch.count_nonzero(expected) > 0
+
+    mps_coords = coords.to(mps_device).requires_grad_()
+    energy = potential(mps_coords, t=0.5)
+    (gradient,) = torch.autograd.grad(energy.sum(), mps_coords)
+    assert energy.device.type == "mps"
+    assert gradient.device.type == "mps"
+    assert all(value.device.type == "cpu" for value in potential.feats.values())
+    torch.testing.assert_close(energy.cpu(), expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gradient.cpu(), expected_gradient, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.mps

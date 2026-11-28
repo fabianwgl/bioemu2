@@ -29,17 +29,17 @@ uv run bioemu2 --help
 
 ## Run
 
-Pass `--device mps` to use the Apple Silicon GPU:
-
 ```bash
 uv run bioemu2 sample-equilibrium \
     --system src/bioemu2/assets/examples/systems/ake.yaml \
-    --out ake --num-samples 2 --device mps
+    --out ake --num-samples 2
 ```
 
-`--device auto` (the default) picks CUDA when available and otherwise the CPU,
-as upstream does, so MPS is always an explicit choice. From Python, use
-`load_model(device="mps")`.
+`--device auto` (the default) picks CUDA when available, then the Apple Silicon
+GPU (MPS), and otherwise the CPU. So on a Mac with Apple Silicon the GPU is used
+by default. Pass `--device cpu` or `--device mps` to choose explicitly. From
+Python, `load_model()` follows the same order and takes `device="cpu"` or
+`device="mps"`.
 
 ## What differs from Linux with an NVIDIA GPU
 
@@ -59,6 +59,9 @@ as upstream does, so MPS is always an explicit choice. From Python, use
   and CUDA generators differ, so the same seed gives different samples on each.
 - **Rigid alignment.** MPS has no SVD kernel, so the 3×3 SVD of each denoising
   step runs on the CPU.
+- **Steering potentials.** The built-in potentials are evaluated on the CPU when
+  the model is on MPS, and the energies and gradients are moved back. On MPS
+  their pair search (`torch.isin`) needs several GiB for about 1000 atoms.
 
 ## Low-memory mode
 
@@ -110,8 +113,11 @@ includes loading the checkpoint and computing the trunk embedding, which took
 about 2 minutes at 370 tokens. The MSA was already cached or took a few seconds
 to fetch.
 
-- At 214 tokens, a batch of 2 on MPS took the same time per sample as a batch of
-  1 (71 s against 72 s), so larger batches do not help at this size.
+- Larger batches help small systems and matter little for larger ones. Per
+  sample and denoising step on MPS, chignolin took 0.09 s at batch 1 and 0.02 s
+  at batch 8; adenylate kinase took 0.41 s at batch 1 and 0.33 s at batch 8.
+- Denoising needs little memory next to the trunk: at 214 tokens a batch of 8
+  added about 1 GiB.
 - At 214 tokens the CPU run peaked at 6.9 GB of resident memory.
 - Maltose-binding protein with its full 4770-row MSA ran out of memory at the
   8.3 GiB limit. With the low-memory cap of 2027 rows it ran.
@@ -119,6 +125,11 @@ to fetch.
   samples came out near both known states: as close as 1.8 Å Cα RMSD to the open
   crystal structure (4AKE) and 3.0 Å to the closed one (1AKE). The
   maltose-binding protein sample was 1.2 Å from the open structure (1OMP).
+- The steered samplers (`edm_gd`, `edm_fk`, `edm_fkc`) ran on MPS for chignolin
+  and for the two-chain SHP2 example with contacts (129 tokens), and `edm_gd` for
+  adenylate kinase (97 s per sample against 72 s unsteered). The myoglobin
+  example with three ligands (208 tokens) ran with `edm`. All frames passed the
+  physicality checks.
 
 ## Run the tests
 
