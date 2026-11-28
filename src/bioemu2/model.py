@@ -56,7 +56,9 @@ LOW_MEMORY_CONFIG_OVERRIDES: dict[str, object] = {
 # Low-memory MSA depth budget: keep rows x tokens at or below this, but never fewer
 # than LOW_MEMORY_MIN_MSA_ROWS rows. Measured on MPS in fp32: trunk memory grows by
 # about 1.9 KB per row-token (0.34 GiB per 512 rows at 370 tokens), on top of about
-# 27 KB per token pair. 750k row-tokens is about 1.4 GiB.
+# 27 KB per token pair. 750k row-tokens is about 1.4 GiB. These numbers are from when
+# the transitions chunked over the hidden dimension. Row chunks need less (1.76M
+# row-tokens at 370 tokens now fit in 8.3 GiB), so the budget is conservative.
 LOW_MEMORY_MSA_ROW_TOKEN_BUDGET = 750_000
 LOW_MEMORY_MIN_MSA_ROWS = 512
 

@@ -322,7 +322,7 @@ class PairMixerModule(nn.Module):
             trimul_tile_size: Tile size for the ``cueq_tiled`` variant
                 (ignored by ``full`` and ``cueq``). ``None`` uses the variant's
                 default tile size.
-            transition_chunk_size: Hidden-dim chunk size baked into every
+            transition_chunk_size: Row-chunk setting baked into every
                 ``Transition`` at construction time. ``None`` disables chunking.
                 Bypassed during training.
             trimul_matmul_precision: Matmul precision override forwarded to TriMul
@@ -394,7 +394,7 @@ class PairMixerLayer(nn.Module):
             trimul_tile_size: Tile size for the ``cueq_tiled`` variant
                 (ignored by ``full`` and ``cueq``). ``None`` uses the variant
                 default.
-            transition_chunk_size: Hidden-dim chunk size baked into the
+            transition_chunk_size: Row-chunk setting baked into the
                 pair-side ``transition_z``. ``None`` disables chunking.
                 Bypassed during training.
             trimul_matmul_precision: Matmul precision override forwarded to TriMul
@@ -501,15 +501,16 @@ class PairMixerMSAModule(nn.Module):
             trimul_tile_size: Tile size for the ``cueq_tiled`` triangle
                 multiplication variant. ``None`` uses the variant default;
                 ignored by other variants.
-            transition_chunk_size: Hidden-dim chunk size baked into every MSA-side
+            transition_chunk_size: Row-chunk setting baked into every MSA-side
                 ``Transition``. ``None`` disables chunking. Bypassed during
                 training.
             opm_variant: Outer-product-mean variant (``"vanilla"`` or
                 ``"triton_memory_saving"``).
             opm_tile_size: Spatial tile size for the triton_memory_saving OPM kernel
                 (ignored by ``vanilla``).
-            pwa_chunk_heads: Chunk pair-weighted-averaging across heads to reduce
-                peak memory at inference. Bypassed during training.
+            pwa_chunk_heads: Chunk pair-weighted-averaging over MSA rows to reduce
+                peak memory at inference (the name is kept from the earlier
+                per-head chunking). Bypassed during training.
             opm_matmul_precision: Matmul precision override forwarded to OPM /
                 TriMul kernel variants that support it. ``None`` preserves each
                 kernel's own default.
@@ -647,7 +648,7 @@ class PairMixerMSALayer(nn.Module):
             trimul_tile_size: Tile size for the ``cueq_tiled`` triangle
                 multiplication variant. ``None`` uses the variant default;
                 ignored by other variants.
-            transition_chunk_size: Hidden-dim chunk size baked into the MSA and
+            transition_chunk_size: Row-chunk setting baked into the MSA and
                 pair ``Transition`` modules. ``None`` disables chunking.
             opm_variant: Outer-product-mean variant (``"vanilla"`` or
                 ``"triton_memory_saving"``).
@@ -725,8 +726,8 @@ class PairMixerMSALayer(nn.Module):
             m: MSA representation ``[B, S, T, msa_s]``.
             token_mask: Token-pair mask ``[B, T, T]``.
             msa_mask: MSA mask ``[B, S, T]``.
-            chunk_heads_pwa: When ``True``, chunk the pair-weighted-averaging
-                head dimension to reduce peak memory at inference. Resolved by
+            chunk_heads_pwa: When ``True``, chunk the pair-weighted averaging
+                over MSA rows to reduce peak memory at inference. Resolved by
                 the parent module from ``self.pwa_chunk_heads`` and the training
                 flag, so callers do not need to set this directly.
 

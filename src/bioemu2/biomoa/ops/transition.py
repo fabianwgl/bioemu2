@@ -1,8 +1,14 @@
-"""SwiGLU MLP with optional LayerNorm and hidden-dimension chunking."""
+"""SwiGLU MLP with optional LayerNorm and row chunking."""
 
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+
+# Hidden activations per row chunk, for each unit of ``chunk_size``. With the low-memory
+# ``chunk_size`` of 128 a chunk holds 2**24 activations (64 MiB in float32). On MPS that was
+# the fastest size measured; for the MSA transition, chunks twice as large ran about 1.6
+# times slower.
+HIDDEN_ACTIVATIONS_PER_CHUNK_UNIT = 2**17
 
 
 class SwiGLU(nn.Module):
@@ -26,8 +32,9 @@ class Transition(nn.Module):
         hidden: Hidden dimension of the gated MLP.
         out_dim: Output dimension; defaults to *dim*.
         use_norm: If True, prepend a LayerNorm.
-        chunk_size: If set, tile the hidden dimension during inference to
-            reduce peak memory.
+        chunk_size: If set, run the MLP on chunks of rows during inference to
+            reduce peak memory. A chunk holds about
+            ``chunk_size * HIDDEN_ACTIVATIONS_PER_CHUNK_UNIT`` hidden activations.
     """
 
     def __init__(
@@ -55,9 +62,9 @@ class Transition(nn.Module):
         When ``use_norm=False`` the pre-LayerNorm step is skipped and the
         forward becomes ``fc3(silu(fc1(x)) * fc2(x))``.
 
-        ``self.chunk_size`` (set in ``__init__``) tiles the hidden dimension
-        to reduce peak memory at inference time. Always bypassed during
-        training to preserve the un-tiled baseline.
+        ``self.chunk_size`` (set in ``__init__``) splits the rows of ``x`` into
+        chunks to reduce peak memory at inference time. Always bypassed during
+        training to preserve the un-chunked baseline.
 
         Args:
             x: Input tensor ``[*, dim]`` (typically ``[B, N, N, dim]``).
@@ -65,27 +72,29 @@ class Transition(nn.Module):
         Returns:
             Output tensor with the same shape as *x*.
         """
-        if self.use_norm:
-            x = self.norm(x)
         if self.chunk_size is None or self.training:
+            if self.use_norm:
+                x = self.norm(x)
             a = self.fc1(x)
             a = F.silu(a)
             b = self.fc2(x)
             b *= a
             b = self.fc3(b)
             return b
-        # Chunked: iterate over hidden dimension to reduce peak memory
+        # Chunked: every row goes through the MLP on its own, so iterate over blocks of rows.
+        # Each block is normalized, expanded to the hidden width and projected back before
+        # the next one starts, and the full-size tensors are only read and written once.
+        # (Chunking the hidden dimension instead re-reads x and accumulates into the output
+        # once per chunk; on MPS that was 2.1 to 2.3 times slower and needed larger buffers.)
         out_dim = self.fc3.weight.shape[0]
-        x_out = x.new_empty(*x.shape[:-1], out_dim)
-        for i in range(0, self.hidden, self.chunk_size):
-            a = x @ self.fc1.weight[i : i + self.chunk_size].T
-            a = F.silu(a, inplace=True)
-            a *= x @ self.fc2.weight[i : i + self.chunk_size].T
-            proj = a @ self.fc3.weight[:, i : i + self.chunk_size].T
-            del a
-            if i == 0:
-                x_out.copy_(proj)
-            else:
-                x_out += proj
-            del proj
-        return x_out
+        rows = x.reshape(-1, x.shape[-1])
+        out = x.new_empty(rows.shape[0], out_dim)
+        step = max(1, self.chunk_size * HIDDEN_ACTIVATIONS_PER_CHUNK_UNIT // self.hidden)
+        for start in range(0, rows.shape[0], step):
+            chunk = rows[start : start + step]
+            if self.use_norm:
+                chunk = self.norm(chunk)
+            b = self.fc2(chunk)
+            b *= F.silu(self.fc1(chunk))
+            out[start : start + step] = self.fc3(b)
+        return out.view(*x.shape[:-1], out_dim)

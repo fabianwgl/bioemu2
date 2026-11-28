@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from bioemu2.biomoa.ops.transition import Transition
+from bioemu2.biomoa.ops.transition import HIDDEN_ACTIVATIONS_PER_CHUNK_UNIT, Transition
 from tests.conftest import set_matmul_precision
 
 from ._accuracy import VariantAccuracyCase
@@ -175,3 +175,29 @@ class TestOptimizedImplementationMatchesReference:
                 rtol=param_rtol,
                 msg=f"parameter gradient {name}",
             )
+
+
+@pytest.mark.parametrize("use_norm", [True, False], ids=["norm", "no_norm"])
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("mps", marks=pytest.mark.mps)], ids=["cpu", "mps"]
+)
+def test_row_chunks_match_unchunked(use_norm: bool, device: str) -> None:
+    """Low-memory mode runs the rows in several chunks, with a ragged last one."""
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("Requires the MPS backend (Apple Silicon)")
+    reference = _make_transition(use_norm=use_norm, device=device)
+    chunked = _make_transition(use_norm=use_norm, chunk_size=1, device=device)
+    chunked.load_state_dict(reference.state_dict())
+    torch.manual_seed(0)
+    x = torch.randn(2, 30, 31, DIM, device=device)
+    rows_per_chunk = HIDDEN_ACTIVATIONS_PER_CHUNK_UNIT // HIDDEN
+    num_rows = x.shape[0] * x.shape[1] * x.shape[2]
+    assert num_rows > 3 * rows_per_chunk and num_rows % rows_per_chunk != 0
+
+    with torch.no_grad():
+        expected = reference(x)
+        actual = chunked(x)
+
+    assert actual.shape == expected.shape
+    assert expected.abs().max().item() > 0
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)

@@ -390,7 +390,7 @@ class SingleConditioning(nn.Module):
             dim_fourier: The fourier embeddings dimension.
             num_transitions: The number of transition layers.
             transition_expansion_factor: The transition expansion factor.
-            transition_chunk_size: Hidden-dim chunk size for the transition
+            transition_chunk_size: Row-chunk setting for the transition
                 layers. ``None`` disables chunking.
             eps: The epsilon value.
             use_dt_conditioning: If True, add an embedded time lag ``dt`` to the token-level
@@ -482,7 +482,7 @@ class PairwiseConditioning(nn.Module):
                 when ``None``.
             num_transitions: The number of transition layers.
             transition_expansion_factor: The transition expansion factor.
-            transition_chunk_size: Hidden-dim chunk size for the transition
+            transition_chunk_size: Row-chunk setting for the transition
                 layers. ``None`` disables chunking.
         """
         super().__init__()
