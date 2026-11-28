@@ -101,20 +101,24 @@ steps, float32, low-memory mode, MPS limited to 8.3 GiB as above.
 | --- | --- | --- | --- | --- |
 | Chignolin | 10 | CPU | 11 s | 30 s for 2 samples |
 | Chignolin | 10 | MPS | 8 s | 26 s for 2 samples |
-| Adenylate kinase | 214 | CPU | 206 s | 566 s for 2 samples |
-| Adenylate kinase | 214 | MPS | 73 s | 212 s for 2 samples |
+| Adenylate kinase | 214 | CPU | 102 s | 287 s for 2 samples |
+| Adenylate kinase | 214 | MPS | 72 s | 203 s for 2 samples |
 | Maltose-binding protein (1OMP) | 370 | MPS | 139 s | 275 s for 1 sample |
 
-The whole run includes loading the checkpoint, fetching the MSA, and the trunk
-embedding, which took about 2 minutes at 370 tokens.
+Each run was measured with nothing else using the CPU. The whole run also
+includes loading the checkpoint and computing the trunk embedding, which took
+about 2 minutes at 370 tokens. The MSA was already cached or took a few seconds
+to fetch.
 
-- At 214 tokens, a batch of 2 on MPS was no faster per sample than a batch of 1
-  (79 s against 73 s), so large batches do not help at this size.
+- At 214 tokens, a batch of 2 on MPS took the same time per sample as a batch of
+  1 (71 s against 72 s), so larger batches do not help at this size.
+- At 214 tokens the CPU run peaked at 6.9 GB of resident memory.
 - Maltose-binding protein with its full 4770-row MSA ran out of memory at the
   8.3 GiB limit. With the low-memory cap of 2027 rows it ran.
-- All samples above passed the protein physicality checks. The MPS samples were
-  2.0 and 2.8 Å Cα RMSD from open adenylate kinase (4AKE) and 1.2 Å from open
-  maltose-binding protein (1OMP).
+- All samples above passed the protein physicality checks. Adenylate kinase
+  samples came out near both known states: as close as 1.8 Å Cα RMSD to the open
+  crystal structure (4AKE) and 3.0 Å to the closed one (1AKE). The
+  maltose-binding protein sample was 1.2 Å from the open structure (1OMP).
 
 ## Run the tests
 
