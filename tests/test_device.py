@@ -1,0 +1,252 @@
+"""Device selection, low-memory settings, and the Apple Silicon (MPS) code path."""
+
+from pathlib import Path
+
+import mdtraj
+import numpy as np
+import pytest
+import torch
+from click.testing import CliRunner
+from hydra.utils import instantiate
+from omegaconf import OmegaConf
+from torch.optim.swa_utils import AveragedModel
+
+import bioemu2.model as model_api
+import bioemu2.sampling as sampling_api
+from bioemu2 import cli, load_model, sample_equilibrium
+from bioemu2.biomoa.models.score_model import TrunkEmbeddings
+from bioemu2.data_interface import Protein, System
+from bioemu2.denoising.rigid_align import weighted_rigid_align
+from bioemu2.model import (
+    LOW_MEMORY_CONFIG_OVERRIDES,
+    InferenceModel,
+    default_low_memory,
+    resolve_device,
+)
+from bioemu2.msa.alignment import MSA
+from bioemu2.paths import EXAMPLES_DIR
+from bioemu2.sampling import rng_seed
+
+SEQUENCE = "ACDEFGHIK"
+SYSTEM = System(entities=[Protein(sequence=SEQUENCE, asym_ids=["A"])])
+DEEP_MSA = MSA({"A": f">query\n{SEQUENCE}\n>hit1\nACDEYGHIK\n>hit2\nAC-EFGHLK\n"})
+
+
+@pytest.fixture
+def tiny_checkpoint(tmp_path: Path) -> Path:
+    torch.manual_seed(0)
+    config_path = tmp_path / "config.yaml"
+    checkpoint_path = tmp_path / "model.ckpt"
+    score_model_config = OmegaConf.load(Path(__file__).parent / "assets" / "tiny_config.yaml")
+    OmegaConf.save({"score_model": score_model_config}, config_path)
+    torch.save(
+        {"model_ema": AveragedModel(instantiate(score_model_config)).state_dict()}, checkpoint_path
+    )
+    return checkpoint_path
+
+
+def _embedding_tensors(embeddings: object) -> dict[str, torch.Tensor]:
+    names = ("s_inputs", "single", "pair", "relative_position_encoding", "distogram")
+    return {name: getattr(embeddings, name).float().cpu() for name in names}
+
+
+def _sample(
+    model: InferenceModel[TrunkEmbeddings], *, batch_size: int, num_steps: int, seed: int
+) -> mdtraj.Trajectory:
+    return sample_equilibrium(
+        SYSTEM,
+        model=model,
+        num_samples=2,
+        batch_size=batch_size,
+        num_steps=num_steps,
+        seed=seed,
+        progress=False,
+    )
+
+
+# --- device resolution ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("request_", [None, "auto"])
+def test_resolve_device_auto_prefers_cuda_then_cpu(request_: str | None) -> None:
+    expected = "cuda" if torch.cuda.is_available() else "cpu"
+    assert resolve_device(request_).type == expected
+
+
+def test_resolve_device_accepts_strings_and_devices() -> None:
+    assert resolve_device("cpu") == torch.device("cpu")
+    assert resolve_device(torch.device("cpu")) == torch.device("cpu")
+
+
+def test_resolve_device_rejects_unavailable_mps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="mps"):
+        resolve_device("mps")
+    # CUDA requests pass through unchanged; later checks report an unusable GPU.
+    assert resolve_device("cuda").type == "cuda"
+
+
+@pytest.mark.parametrize(
+    ("device", "platform", "expected"),
+    [
+        ("mps", "darwin", True),
+        ("cpu", "darwin", True),
+        ("cpu", "linux", False),
+        ("cuda", "linux", False),
+    ],
+)
+def test_default_low_memory(
+    monkeypatch: pytest.MonkeyPatch, device: str, platform: str, expected: bool
+) -> None:
+    monkeypatch.setattr(model_api.sys, "platform", platform)
+    assert default_low_memory(torch.device(device)) is expected
+
+
+# --- CLI -------------------------------------------------------------------------
+
+
+class _StopBeforeLoading(Exception):
+    pass
+
+
+@pytest.mark.parametrize("command", ["sample-equilibrium", "predict-structure"])
+@pytest.mark.parametrize(
+    ("extra_args", "expected"),
+    [
+        ([], {"device": "auto", "low_memory": None, "max_msa_rows": None}),
+        (
+            ["--device", "mps", "--no-low-memory", "--max-msa-rows", "64"],
+            {"device": "mps", "low_memory": False, "max_msa_rows": 64},
+        ),
+        (["--device", "cpu", "--low-memory"], {"device": "cpu", "low_memory": True}),
+    ],
+)
+def test_cli_passes_device_options_to_load_model(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    command: str,
+    extra_args: list[str],
+    expected: dict[str, object],
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_load_model(**kwargs: object) -> None:
+        captured.update(kwargs)
+        raise _StopBeforeLoading
+
+    monkeypatch.setattr(cli, "load_model", fake_load_model)
+    system_path = EXAMPLES_DIR / "systems" / "chignolin.yaml"
+    args = [command, "--system", str(system_path), "--out", str(tmp_path / "out"), *extra_args]
+    result = CliRunner().invoke(cli.main, args)
+    assert isinstance(result.exception, _StopBeforeLoading), result.output
+    for key, value in expected.items():
+        assert captured[key] == value
+
+
+def test_cli_rejects_unknown_device(tmp_path: Path) -> None:
+    system_path = EXAMPLES_DIR / "systems" / "chignolin.yaml"
+    args = ["sample-equilibrium", "--system", str(system_path), "--out", str(tmp_path / "o")]
+    result = CliRunner().invoke(cli.main, [*args, "--device", "tpu"])
+    assert result.exit_code == 2
+
+
+def test_context_parallel_commands_have_no_single_device_options() -> None:
+    for command in cli.context_parallel_commands.commands.values():
+        names = {param.name for param in command.params}
+        assert not names & {"device", "low_memory", "max_msa_rows", "compile_denoiser"}
+
+
+# --- low-memory settings and MSA cap ---------------------------------------------
+
+
+def test_low_memory_overrides_apply_and_keep_results(
+    tiny_checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sampling_api, "get_msa", lambda system: DEEP_MSA)
+    default = load_model(checkpoint_path=tiny_checkpoint, device="cpu", low_memory=False)
+    low_memory = load_model(checkpoint_path=tiny_checkpoint, device="cpu", low_memory=True)
+
+    chunk = LOW_MEMORY_CONFIG_OVERRIDES[
+        "score_model.sequence_embedder.tiling_cfg.transition_chunk_size"
+    ]
+    chunk_sizes = lambda model: {  # noqa: E731
+        module.chunk_size
+        for module in model.score_model.modules()
+        if type(module).__name__ == "Transition"
+    }
+    assert chunk_sizes(default) == {None}
+    assert chunk in chunk_sizes(low_memory)
+
+    reference = _sample(default, batch_size=1, num_steps=2, seed=7)
+    chunked = _sample(low_memory, batch_size=1, num_steps=2, seed=7)
+    np.testing.assert_allclose(chunked.xyz, reference.xyz, rtol=0, atol=1e-5)
+
+
+def test_max_msa_rows_matches_manual_subsampling(tiny_checkpoint: Path) -> None:
+    full = load_model(checkpoint_path=tiny_checkpoint, device="cpu")
+    capped = load_model(checkpoint_path=tiny_checkpoint, device="cpu", max_msa_rows=2)
+
+    expected = _embedding_tensors(full.embed(SYSTEM, msa=DEEP_MSA[:2], mode="equilibrium"))
+    actual = _embedding_tensors(capped.embed(SYSTEM, msa=DEEP_MSA, mode="equilibrium"))
+    uncapped = _embedding_tensors(full.embed(SYSTEM, msa=DEEP_MSA, mode="equilibrium"))
+    for name, tensor in expected.items():
+        torch.testing.assert_close(actual[name], tensor, rtol=0, atol=0)
+    assert not torch.equal(uncapped["pair"], expected["pair"])
+
+
+# --- MPS (Apple Silicon GPU) -----------------------------------------------------
+
+
+@pytest.mark.mps
+def test_mps_trunk_embeddings_match_cpu(tiny_checkpoint: Path, mps_device: torch.device) -> None:
+    cpu_model = load_model(checkpoint_path=tiny_checkpoint, device="cpu")
+    mps_model = load_model(checkpoint_path=tiny_checkpoint, device=mps_device)
+    assert mps_model.device.type == "mps"
+
+    expected = _embedding_tensors(cpu_model.embed(SYSTEM, msa=DEEP_MSA, mode="equilibrium"))
+    actual = _embedding_tensors(mps_model.embed(SYSTEM, msa=DEEP_MSA, mode="equilibrium"))
+    for name, tensor in expected.items():
+        torch.testing.assert_close(actual[name], tensor, rtol=1e-4, atol=1e-4, msg=name)
+
+
+@pytest.mark.mps
+def test_mps_sampling_end_to_end(
+    tiny_checkpoint: Path, mps_device: torch.device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sampling_api, "get_msa", lambda system: DEEP_MSA)
+    model = load_model(checkpoint_path=tiny_checkpoint, device=mps_device)
+    first = _sample(model, batch_size=2, num_steps=3, seed=11)
+    second = _sample(model, batch_size=2, num_steps=3, seed=11)
+    assert first.n_frames == 2
+    assert np.isfinite(first.xyz).all()
+    # Same seed on the same device gives the same samples.
+    np.testing.assert_allclose(second.xyz, first.xyz, rtol=0, atol=1e-5)
+
+
+@pytest.mark.mps
+def test_mps_rigid_align_matches_cpu(mps_device: torch.device) -> None:
+    torch.manual_seed(3)
+    source = torch.randn(4, 20, 3)
+    dest = torch.randn(4, 20, 3)
+    weights = torch.rand(4, 20) + 0.1
+    mask = torch.ones(4, 20)
+    mask[:, -3:] = 0
+
+    expected = weighted_rigid_align(source, dest, weights, mask)
+    actual = weighted_rigid_align(*(t.to(mps_device) for t in (source, dest, weights, mask)))
+    for name, got, want in zip(("aligned", "rotation", "translation"), actual, expected):
+        assert got.device.type == "mps"
+        torch.testing.assert_close(got.cpu(), want, rtol=1e-4, atol=1e-4, msg=name)
+    rotation = actual[1].cpu()
+    torch.testing.assert_close(torch.det(rotation), torch.ones(4), rtol=0, atol=1e-4)
+
+
+@pytest.mark.mps
+def test_rng_seed_restores_mps_generator_state(mps_device: torch.device) -> None:
+    before = torch.mps.get_rng_state()
+    with rng_seed(5):
+        first = torch.randn(4, device=mps_device).cpu()
+    with rng_seed(5):
+        second = torch.randn(4, device=mps_device).cpu()
+    assert torch.equal(first, second)
+    assert torch.equal(before, torch.mps.get_rng_state())

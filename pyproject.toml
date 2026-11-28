@@ -115,6 +115,7 @@ markers = [
     "requires_4gpu: requires at least four visible CUDA GPUs; automatically skipped otherwise",
     "slow: marks tests that take longer than 30 seconds",
     "serial: marks tests that should not run in parallel",
+    "mps: requires the Apple Silicon MPS backend; skipped when unavailable",
 ]
 
 [tool.ruff]

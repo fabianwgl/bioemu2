@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import re
+import sys
 from pathlib import Path
 from typing import Protocol
 
@@ -42,6 +43,15 @@ from bioemu2.structure.batch import batch_collate
 from bioemu2.structure.preparation import prepare_structure
 
 logger = logging.getLogger(__name__)
+
+# Config overrides for memory-limited devices (Apple Silicon unified memory, small
+# GPUs). Chunking keeps the state_dict layout, so any checkpoint loads unchanged.
+# The unchunked MSA transition alone needs about 3 x 2 KB x rows x tokens (fp32).
+LOW_MEMORY_CONFIG_OVERRIDES: dict[str, object] = {
+    "score_model.sequence_embedder.tiling_cfg.transition_chunk_size": 128,
+    "score_model.sequence_embedder.tiling_cfg.pwa_chunk_heads": True,
+    "score_model.tiling_cfg.transition_chunk_size": 128,
+}
 
 
 class InferenceModel[TrunkT: TrunkEmbeddings | CPTrunkEmbeddings](Protocol):
@@ -129,6 +139,7 @@ class _InferenceModel(nn.Module):
         model_fingerprint: str,
         embedding_cache_dir: Path | None = None,
         matmul_precision: str | None = None,
+        max_msa_rows: int | None = None,
     ) -> None:
         """Initialize the inference wrapper.
 
@@ -139,6 +150,9 @@ class _InferenceModel(nn.Module):
                 Denoising is not autocast.
             model_fingerprint: Identity of the loaded checkpoint and inference config.
             embedding_cache_dir: Persistent cache directory, or None to disable caching.
+            max_msa_rows: Keep only the first this many MSA rows (query row first) before
+                embedding, or None to use the full alignment. Trunk memory grows linearly
+                with MSA depth.
         """
         super().__init__()
         self.score_model = score_model
@@ -147,6 +161,7 @@ class _InferenceModel(nn.Module):
         self.model_fingerprint = model_fingerprint
         self.embedding_cache_dir = embedding_cache_dir
         self._matmul_precision = matmul_precision
+        self.max_msa_rows = max_msa_rows
 
     @property
     def device(self) -> torch.device:
@@ -172,6 +187,9 @@ class _InferenceModel(nn.Module):
         """Compute the sequence-trunk embeddings for a system."""
         if msa is None:
             raise ValueError("msa is required for single-device embedding.")
+        if self.max_msa_rows is not None:
+            # Same convention as ColabFold's MAX_SEQS cut: keep the first rows.
+            msa = msa[: self.max_msa_rows]
         cache_metadata = None
         if self.embedding_cache_dir is not None:
             cache_metadata = entry_metadata(
@@ -259,11 +277,19 @@ def _load_score_model(
     config_path: Path,
     *,
     fingerprint_required: bool,
+    config_overrides: dict[str, object] | None = None,
 ) -> tuple[nn.Module, str]:
-    """Instantiate and load EMA weights from a BioEmu2 release checkpoint and config."""
+    """Instantiate and load EMA weights from a BioEmu2 release checkpoint and config.
+
+    ``config_overrides`` maps dotted config keys to values set before instantiation.
+    Use it only for settings that keep the state_dict layout (tiling, chunking); the
+    fingerprint still hashes the config file as written.
+    """
     model_config = OmegaConf.load(config_path)
     if not isinstance(model_config, DictConfig) or "score_model" not in model_config:
         raise ValueError(f"Config {config_path} must define a score_model mapping.")
+    for key, value in (config_overrides or {}).items():
+        OmegaConf.update(model_config, key, value, force_add=True)
     score_model = instantiate(model_config.score_model)
     averaged_model = AveragedModel(score_model)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
@@ -290,17 +316,27 @@ def load_model_for_inference(
     embedding_cache_dir: Path | None = None,
     compile_denoiser: bool = False,
     matmul_precision: str | None = None,
+    low_memory: bool = False,
+    max_msa_rows: int | None = None,
 ) -> InferenceModel[TrunkEmbeddings]:
-    """Load an EMA score model with fixed inference settings."""
+    """Load an EMA score model with fixed inference settings.
+
+    ``low_memory`` applies :data:`LOW_MEMORY_CONFIG_OVERRIDES` (chunked transitions and
+    pair-weighted averaging). Results match the default path up to float reordering.
+    """
     if compile_denoiser and (device.type != "cuda"):
         raise ValueError("compile_denoiser requires a CUDA device.")
     if matmul_precision is not None and (device.type != "cuda"):
-        logger.warning(
-            f"matmul_precision {matmul_precision} requires a CUDA device. The setting has no effects",
-        )
+        # Only CUDA has TF32 matmuls, so the setting is a no-op here. The CLI and
+        # load_model default to "high", so warning would fire on every cpu/mps run.
+        logger.debug("Ignoring matmul_precision=%r on %s device.", matmul_precision, device.type)
+        matmul_precision = None
     autocast_dtype = get_autocast_dtype(precision)
     model, fingerprint = _load_score_model(
-        checkpoint_path, config_path, fingerprint_required=embedding_cache_dir is not None
+        checkpoint_path,
+        config_path,
+        fingerprint_required=embedding_cache_dir is not None,
+        config_overrides=LOW_MEMORY_CONFIG_OVERRIDES if low_memory else None,
     )
     model = model.to(device)
     if not isinstance(model, BioMoaCModel):
@@ -319,10 +355,46 @@ def load_model_for_inference(
             model_fingerprint=fingerprint,
             embedding_cache_dir=embedding_cache_dir if fingerprint else None,
             matmul_precision=matmul_precision,
+            max_msa_rows=max_msa_rows,
         )
         .eval()
         .requires_grad_(False)
     )
+
+
+DEVICE_CHOICES = ("auto", "cpu", "mps", "cuda")
+
+
+def resolve_device(device: str | torch.device | None = None) -> torch.device:
+    """Turn a device request into a ``torch.device``.
+
+    Args:
+        device: ``None`` or ``"auto"`` picks CUDA when available, else CPU.
+            Anything else is passed to ``torch.device``, e.g. ``"cpu"``, ``"mps"``
+            (Apple Silicon GPU) or ``"cuda:1"``.
+
+    Raises:
+        RuntimeError: If MPS is requested but unavailable. CUDA requests are checked
+            by ``_check_cuda_device_supported`` and by PyTorch itself.
+    """
+    if device is None or str(device) == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    resolved = torch.device(device)
+    if resolved.type == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError(
+            "Device 'mps' was requested, but this PyTorch build or machine has no MPS "
+            "support (Apple Silicon with macOS 14 or newer is required)."
+        )
+    return resolved
+
+
+def default_low_memory(device: torch.device) -> bool:
+    """Whether ``load_model`` turns on low-memory settings by default for *device*.
+
+    True for MPS and for CPU on macOS, where model and activations share the
+    machine's unified memory. False elsewhere, which keeps upstream behaviour.
+    """
+    return device.type == "mps" or (device.type == "cpu" and sys.platform == "darwin")
 
 
 def _check_cuda_device_supported(device: torch.device) -> None:
@@ -374,6 +446,8 @@ def load_model(
     precision: str = "bf16-mixed",
     compile_denoiser: bool = False,
     matmul_precision: str | None = "high",
+    low_memory: bool | None = None,
+    max_msa_rows: int | None = None,
 ) -> InferenceModel[TrunkEmbeddings]:
     """Load a BioEmu2 checkpoint from Hugging Face or from a local file.
 
@@ -389,7 +463,8 @@ def load_model(
         cache_dir: Directory for downloaded Hugging Face checkpoints. Defaults to the
             standard Hugging Face cache, which ``HF_HUB_CACHE`` or ``HF_HOME`` can
             relocate. Not allowed with ``checkpoint_path``.
-        device: Inference device. Defaults to CUDA when available, otherwise CPU.
+        device: Inference device: ``"auto"`` (default; CUDA when available, otherwise
+            CPU), ``"cpu"``, ``"mps"`` (Apple Silicon GPU) or a CUDA device string.
         precision: Inference precision policy.
         compile_denoiser: Compile the denoiser layers with ``torch.compile``. The first
             denoising step compiles them, which takes a few seconds; later steps and
@@ -400,7 +475,12 @@ def load_model(
             matmul precision. ``None`` is not a precision level: it leaves PyTorch's
             global setting unchanged, which defaults to ``"highest"`` (full-precision
             float32 matmuls), so ``None`` is effectively higher precision than ``"high"``.
-            Embedding and static-context computation are unaffected. Requires CUDA unless ``None``.
+            Embedding and static-context computation are unaffected. Ignored without CUDA.
+        low_memory: Chunk transitions and pair-weighted averaging to cut peak memory
+            (see ``LOW_MEMORY_CONFIG_OVERRIDES``). ``None`` turns it on for MPS and for
+            CPU on macOS (see ``default_low_memory``).
+        max_msa_rows: Keep only the first this many MSA rows before embedding, or
+            ``None`` for the full alignment (up to 4092 rows from ColabFold).
 
     Returns:
         Loaded model ready for embedding and sampling.
@@ -416,10 +496,10 @@ def load_model(
         raise ValueError("Pass only one of checkpoint or checkpoint_path.")
     if checkpoint_path is not None and cache_dir is not None:
         raise ValueError("cache_dir applies only to Hugging Face checkpoints, not checkpoint_path.")
-    resolved_device = torch.device(
-        device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
-    )
+    resolved_device = resolve_device(device)
     _check_cuda_device_supported(resolved_device)
+    if low_memory is None:
+        low_memory = default_low_memory(resolved_device)
     name = DEFAULT_CHECKPOINT if checkpoint is None else checkpoint
     if checkpoint_path is not None:
         checkpoint_files = resolve_checkpoint_files(checkpoint_path)
@@ -434,4 +514,6 @@ def load_model(
         embedding_cache_dir=cache_directory(),
         compile_denoiser=compile_denoiser,
         matmul_precision=matmul_precision,
+        low_memory=low_memory,
+        max_msa_rows=max_msa_rows,
     )

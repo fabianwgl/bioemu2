@@ -164,7 +164,12 @@ def weighted_rigid_align(
     # ``gesvd`` raises ``_LinAlgError`` on ill-conditioned inputs; catch so a single rank
     # cannot deadlock DDP. Fall back to translation-only alignment for the whole micro-batch.
     try:
-        U, S, Vh = torch.linalg.svd(cov_matrix, driver="gesvd" if cov_matrix.is_cuda else None)
+        if cov_matrix.device.type == "mps":
+            # MPS has no SVD kernel. The B x 3 x 3 problem is tiny, so solve it on CPU
+            # explicitly instead of relying on PyTorch's warning CPU fallback.
+            U, S, Vh = (t.to(cov_matrix.device) for t in torch.linalg.svd(cov_matrix.cpu()))
+        else:
+            U, S, Vh = torch.linalg.svd(cov_matrix, driver="gesvd" if cov_matrix.is_cuda else None)
     except torch._C._LinAlgError as e:
         logger.warning(
             "weighted_rigid_align: SVD failed (%s); falling back to translation-only "

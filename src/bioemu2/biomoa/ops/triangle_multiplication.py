@@ -59,6 +59,31 @@ class TriMulVariant(StrEnum):
     CUEQ_TILED = "cueq_tiled"
 
 
+_CUEQ_VARIANTS = frozenset({TriMulVariant.CUEQ, TriMulVariant.CUEQ_TILED})
+_warned_cueq_fallback = False
+
+
+def resolve_trimul_variant(variant: "TriMulVariant | str") -> TriMulVariant:
+    """Return *variant*, or ``FULL`` when it needs cuEquivariance and it is missing.
+
+    cuEquivariance ships only for Linux + NVIDIA. Every variant shares one
+    state_dict layout, so a checkpoint configured for ``cueq`` loads and runs
+    unchanged with ``full`` (slower, O(N^2 D) memory). Logs one warning per process.
+    """
+    global _warned_cueq_fallback
+    variant = TriMulVariant(variant)
+    if variant in _CUEQ_VARIANTS and not HAS_CUEQ:
+        if not _warned_cueq_fallback:
+            logger.warning(
+                "trimul_variant=%r needs cuequivariance, which is not installed "
+                "(Linux + NVIDIA only); using 'full' instead.",
+                str(variant),
+            )
+            _warned_cueq_fallback = True
+        return TriMulVariant.FULL
+    return variant
+
+
 class _TriMulBase(nn.Module):
     """Shared weights and helpers for all TriangleMultiplication variants."""
 

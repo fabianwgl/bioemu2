@@ -34,6 +34,9 @@ mapping the caller should pass to its sub-modules.
 import logging
 from typing import Any
 
+import bioemu2
+from bioemu2.biomoa.ops import triangle_multiplication
+
 logger = logging.getLogger(__name__)
 
 GLOBAL_TILE_KEY = "tile_size"
@@ -91,6 +94,15 @@ PREFERRED_VARIANT_FOR_TILING: dict[str, str] = {
     "opm_tile_size": "triton_memory_saving",
     "trimul_tile_size": "cueq_tiled",
 }
+
+
+def _variant_available(variant: str) -> bool:
+    """Whether the kernels behind a tiling-capable *variant* are installed."""
+    if variant == "triton_memory_saving":
+        return bioemu2.HAS_TRITON
+    if variant == "cueq_tiled":
+        return triangle_multiplication.HAS_CUEQ
+    return True
 
 
 def _default_for(key: str) -> Any:
@@ -239,6 +251,18 @@ def _switch_variants_for_tiling(
         if str(active) in supported:
             continue
         preferred = PREFERRED_VARIANT_FOR_TILING[key]
+        if not _variant_available(preferred):
+            logger.warning(
+                "Ignoring tiling_cfg[%s]=%r: it needs variant %r, whose kernels are "
+                "not installed on this platform; keeping %s=%r.",
+                key,
+                resolved[key],
+                preferred,
+                variant_kwarg,
+                str(active),
+            )
+            resolved[key] = _default_for(key)
+            continue
         logger.warning(
             "Switching %s from %r to %r because tiling_cfg[%s]=%r requires "
             "a tiling-capable variant (supported: %s, module_name=%r).",

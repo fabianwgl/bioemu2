@@ -300,8 +300,14 @@ def rng_seed(seed: int | None) -> Generator[None, None, None]:
     if seed is None:
         yield
         return
-    devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
-    with torch.random.fork_rng(devices=devices):
+    if torch.cuda.is_available():
+        rng_ctx = torch.random.fork_rng(devices=list(range(torch.cuda.device_count())))
+    elif torch.backends.mps.is_available():
+        # torch.manual_seed also seeds MPS; fork its state too so it is restored.
+        rng_ctx = torch.random.fork_rng(device_type="mps")
+    else:
+        rng_ctx = torch.random.fork_rng(devices=[])
+    with rng_ctx:
         torch.manual_seed(seed)
         yield
 

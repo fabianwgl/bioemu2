@@ -23,7 +23,7 @@ from bioemu2.context_parallel import api as cp_api
 from bioemu2.data_interface import Contact, System, convert_boltz, load_system_and_contacts
 from bioemu2.denoising.samplers import Sampler
 from bioemu2.denoising.steering.potentials import Potential
-from bioemu2.model import load_model
+from bioemu2.model import DEVICE_CHOICES, load_model
 from bioemu2.msa.alignment import get_msa
 from bioemu2.physicality import PhysicalityFilterMode, PhysicalityReport
 from bioemu2.propagation import propagate, propagate_with_embeddings
@@ -167,6 +167,26 @@ def _common_options(function: Callable) -> Callable:
 
 def _speed_options(function: Callable) -> Callable:
     options = [
+        click.option(
+            "--device",
+            type=click.Choice(DEVICE_CHOICES),
+            default="auto",
+            show_default=True,
+            help="Inference device. 'auto' uses CUDA when available, otherwise CPU. "
+            "'mps' runs on the Apple Silicon GPU.",
+        ),
+        click.option(
+            "--low-memory/--no-low-memory",
+            default=None,
+            help="Chunk transitions and pair-weighted averaging to cut peak memory. "
+            "Default: on for mps and for CPU on macOS, off elsewhere.",
+        ),
+        click.option(
+            "--max-msa-rows",
+            type=click.IntRange(min=1),
+            help="Keep only the first N MSA rows (query first). Trunk memory grows "
+            "linearly with MSA depth; ColabFold returns up to 4092 rows.",
+        ),
         click.option(
             "--precision",
             type=click.Choice(["32-true", "bf16-mixed"]),
@@ -380,6 +400,9 @@ def sample_equilibrium_command(
     physicality_filter: str,
     compile_denoiser: bool,
     matmul_precision: str | None,
+    device: str,
+    low_memory: bool | None,
+    max_msa_rows: int | None,
 ) -> None:
     """Sample the equilibrium ensemble."""
     resolved_system, contacts, resolved_checkpoint = _resolve_common(
@@ -398,6 +421,9 @@ def sample_equilibrium_command(
         precision=precision,
         compile_denoiser=compile_denoiser,
         matmul_precision=matmul_precision,
+        device=device,
+        low_memory=low_memory,
+        max_msa_rows=max_msa_rows,
     )
     sample_equilibrium(
         resolved_system,
@@ -441,6 +467,9 @@ def predict_structure_command(
     physicality_filter: str,
     compile_denoiser: bool,
     matmul_precision: str | None,
+    device: str,
+    low_memory: bool | None,
+    max_msa_rows: int | None,
 ) -> None:
     """Predict the folded structure."""
     resolved_system, contacts, resolved_checkpoint = _resolve_common(
@@ -459,6 +488,9 @@ def predict_structure_command(
         precision=precision,
         compile_denoiser=compile_denoiser,
         matmul_precision=matmul_precision,
+        device=device,
+        low_memory=low_memory,
+        max_msa_rows=max_msa_rows,
     )
     predict_structure(
         resolved_system,
@@ -527,6 +559,9 @@ def propagate_command(
     physicality_filter: str,
     compile_denoiser: bool,
     matmul_precision: str | None,
+    device: str,
+    low_memory: bool | None,
+    max_msa_rows: int | None,
 ) -> None:
     """Sample endpoints at a time lag from a CIF or each frame of an XTC.
 
@@ -579,6 +614,9 @@ def propagate_command(
         precision=precision,
         compile_denoiser=compile_denoiser,
         matmul_precision=matmul_precision,
+        device=device,
+        low_memory=low_memory,
+        max_msa_rows=max_msa_rows,
     )
     if num_steps is None and potentials is None:
         endpoints = propagate(
@@ -699,8 +737,10 @@ _cp_commands: list[tuple[click.Command, SamplingMode]] = [
 for _command, _mode in _cp_commands:
     _params = []
     for _option in _command.params:
-        # The CP model loader does not support denoiser compilation.
-        if _option.name == "compile_denoiser":
+        # The CP model loader does not support denoiser compilation, and CP picks
+        # its devices from the distributed session, so the single-device options
+        # (--device, --low-memory, --max-msa-rows) do not apply.
+        if _option.name in ("compile_denoiser", "device", "low_memory", "max_msa_rows"):
             continue
         _cp_option = copy(_option)
         if isinstance(_cp_option, click.Option):

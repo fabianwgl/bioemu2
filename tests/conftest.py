@@ -33,6 +33,14 @@ def gpu_device() -> torch.device:
     return torch.device("cuda")
 
 
+@pytest.fixture
+def mps_device() -> torch.device:
+    """Return the Apple Silicon MPS device, skipping the test if unavailable."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("Requires the MPS backend (Apple Silicon)")
+    return torch.device("mps")
+
+
 @pytest.fixture(scope="session")
 def pdb_files_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Extract immutable RCSB structures downloaded on 2026-08-24 for offline tests."""

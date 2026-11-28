@@ -8,6 +8,9 @@ immutability of the input dict, parametrized over every public
 
 import pytest
 
+import bioemu2
+import bioemu2.biomoa.utils.tiling as tiling_module
+from bioemu2.biomoa.ops import triangle_multiplication
 from bioemu2.biomoa.ops.outer_product_mean import OPMVariant
 from bioemu2.biomoa.utils.tiling import (
     _BOOL_KEYS,
@@ -20,6 +23,18 @@ from bioemu2.biomoa.utils.tiling import (
 )
 
 ALL_MODULES = sorted(MODULE_KNOWN_KEYS)
+
+
+@pytest.fixture(autouse=True)
+def _all_variants_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the switching tests independent of which kernels are installed.
+
+    Triton and cuEquivariance exist only on Linux (+ NVIDIA). Tests of the
+    unavailable case override this.
+    """
+    monkeypatch.setattr(tiling_module, "_variant_available", lambda variant: True)
+
+
 STRUCTURE = "BioMoaCModel"
 PAIRMIXER = "PairMixerSequenceEmbedder"
 
@@ -377,3 +392,37 @@ def test_input_variants_dict_not_mutated():
         variants=variants,
     )
     assert variants == snapshot
+
+
+@pytest.mark.parametrize(
+    ("key", "variant_kwarg", "active"),
+    [
+        ("opm_tile_size", "opm_variant", "vanilla"),
+        ("trimul_tile_size", "trimul_variant", "full"),
+    ],
+)
+def test_unavailable_preferred_variant_keeps_variant_and_drops_size(
+    monkeypatch: pytest.MonkeyPatch, caplog, key: str, variant_kwarg: str, active: str
+):
+    # Without Triton / cuEquivariance (macOS, CPU-only installs) the tiling-capable
+    # variant cannot run, so the resolver must not switch to it.
+    monkeypatch.setattr(tiling_module, "_variant_available", lambda variant: False)
+    with caplog.at_level("WARNING", logger=_LOGGER):
+        resolved, variants = resolve_tiling_cfg(
+            {key: 64},
+            module_name=PAIRMIXER,
+            variants={variant_kwarg: active},
+        )
+    assert variants[variant_kwarg] == active
+    assert resolved[key] is None
+    msgs = [r.getMessage() for r in caplog.records if r.name == _LOGGER]
+    assert len(msgs) == 1
+    assert "Ignoring" in msgs[0]
+    assert key in msgs[0]
+
+
+def test_variant_available_reflects_installed_kernels(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.undo()  # drop the autouse override; test the real function
+    assert tiling_module._variant_available("vanilla") is True
+    assert tiling_module._variant_available("triton_memory_saving") is bioemu2.HAS_TRITON
+    assert tiling_module._variant_available("cueq_tiled") is triangle_multiplication.HAS_CUEQ

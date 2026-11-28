@@ -13,7 +13,7 @@ from bioemu2.biomoa.ops.outer_product_mean import OPMVariant
 from bioemu2.biomoa.ops.pair_weighted_averaging import PairWeightedAveraging
 from bioemu2.biomoa.ops.transition import Transition
 from bioemu2.biomoa.ops.triangle_multiplication import REGISTRY as TRIMUL_REGISTRY
-from bioemu2.biomoa.ops.triangle_multiplication import TriMulVariant
+from bioemu2.biomoa.ops.triangle_multiplication import TriMulVariant, resolve_trimul_variant
 from bioemu2.biomoa.utils.precision import resolve_precision_cfg
 from bioemu2.biomoa.utils.strategy import make
 from bioemu2.biomoa.utils.tiling import resolve_tiling_cfg
@@ -404,7 +404,7 @@ class PairMixerLayer(nn.Module):
         super().__init__()
         self.token_z = token_z
         self.dropout = dropout
-        trimul_variant = TriMulVariant(trimul_variant)
+        trimul_variant = resolve_trimul_variant(trimul_variant)
         self.tri_mul_out = make(
             TRIMUL_REGISTRY,
             trimul_variant,
@@ -675,7 +675,7 @@ class PairMixerMSALayer(nn.Module):
             c_h=32,
             num_heads=8,
         )
-        trimul_variant = TriMulVariant(trimul_variant)
+        trimul_variant = resolve_trimul_variant(trimul_variant)
         self.tri_mul_out = make(
             TRIMUL_REGISTRY,
             trimul_variant,

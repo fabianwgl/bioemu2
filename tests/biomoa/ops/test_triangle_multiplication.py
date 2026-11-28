@@ -3,6 +3,8 @@
 import pytest
 import torch
 
+from bioemu2.biomoa.modules.pairmixer import PairMixerLayer
+from bioemu2.biomoa.ops import triangle_multiplication as trimul
 from bioemu2.biomoa.ops.triangle_multiplication import REGISTRY
 from bioemu2.biomoa.utils.strategy import make
 from tests.conftest import set_matmul_precision
@@ -397,3 +399,47 @@ class TestMasking:
         assert torch.count_nonzero(x.grad[~mask]) == 0
         assert torch.count_nonzero(x.grad[mask]) > 0
         assert _parameter_grads(module)
+
+
+class TestCueqFallback:
+    """Without cuEquivariance (macOS, CPU-only installs) cueq variants run as ``full``."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_warning_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(trimul, "_warned_cueq_fallback", False)
+
+    @pytest.mark.parametrize("variant", ["cueq", "cueq_tiled"])
+    def test_resolves_to_full_and_warns_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog, variant: str
+    ) -> None:
+        monkeypatch.setattr(trimul, "HAS_CUEQ", False)
+        with caplog.at_level("WARNING", logger=trimul.__name__):
+            assert trimul.resolve_trimul_variant(variant) is trimul.TriMulVariant.FULL
+            assert trimul.resolve_trimul_variant(variant) is trimul.TriMulVariant.FULL
+        assert len([r for r in caplog.records if r.name == trimul.__name__]) == 1
+
+    @pytest.mark.parametrize("variant", ["full", "cueq", "cueq_tiled"])
+    def test_unchanged_when_cueq_installed(
+        self, monkeypatch: pytest.MonkeyPatch, variant: str
+    ) -> None:
+        monkeypatch.setattr(trimul, "HAS_CUEQ", True)
+        assert trimul.resolve_trimul_variant(variant) == variant
+
+    def test_cueq_layer_matches_full_on_cpu(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(trimul, "HAS_CUEQ", False)
+        torch.manual_seed(0)
+        full = PairMixerLayer(token_s=32, token_z=DIM, trimul_variant="full").eval()
+        cueq = PairMixerLayer(token_s=32, token_z=DIM, trimul_variant="cueq").eval()
+        assert isinstance(cueq.tri_mul_out, trimul.TriangleMultiplicationFull)
+        with torch.no_grad():
+            for parameter in full.parameters():
+                if torch.count_nonzero(parameter) == 0:
+                    parameter.normal_(std=0.02)
+        cueq.load_state_dict(full.state_dict())
+        s = torch.randn(1, N, 32)
+        z = torch.randn(1, N, N, DIM)
+        mask = torch.ones(1, N, N, dtype=torch.bool)
+        with torch.no_grad():
+            _, z_full = full(s, z, mask)
+            _, z_cueq = cueq(s, z, mask)
+        torch.testing.assert_close(z_cueq, z_full, rtol=0, atol=0)
