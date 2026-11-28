@@ -551,6 +551,7 @@ def load_model(
     _check_cuda_device_supported(resolved_device)
     if low_memory is None:
         low_memory = default_low_memory(resolved_device)
+    logger.info("Using device %s%s.", resolved_device, " in low-memory mode" if low_memory else "")
     name = DEFAULT_CHECKPOINT if checkpoint is None else checkpoint
     if checkpoint_path is not None:
         checkpoint_files = resolve_checkpoint_files(checkpoint_path)

@@ -126,6 +126,18 @@ def test_default_low_memory(
     assert default_low_memory(torch.device(device)) is expected
 
 
+@pytest.mark.parametrize(
+    ("low_memory", "message"),
+    [(False, "Using device cpu."), (True, "Using device cpu in low-memory mode.")],
+)
+def test_load_model_logs_device(
+    tiny_checkpoint: Path, caplog: pytest.LogCaptureFixture, low_memory: bool, message: str
+) -> None:
+    with caplog.at_level("INFO", logger=model_api.__name__):
+        load_model(checkpoint_path=tiny_checkpoint, device="cpu", low_memory=low_memory)
+    assert message in caplog.text
+
+
 # --- CLI -------------------------------------------------------------------------
 
 
