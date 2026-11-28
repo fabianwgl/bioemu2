@@ -1,9 +1,11 @@
+import pytest
 import torch
 
 from bioemu2.biomoa.ops.atom_token_ops import (
     broadcast_token_pair_to_atom_window,
     broadcast_tokens_to_atoms,
     gather_center_tokens_from_atomic,
+    gather_rows,
     scatter_mean_atoms_to_tokens,
     window_atom_single_to_pair_keys,
     windowed_atom_pair_geometry,
@@ -59,6 +61,45 @@ def _scatter_mean_reference(per_atom, tok_idx, atom_pad_mask, num_tokens):
                     count += 1.0
             out[b, t] = total / (count + 1e-6)
     return out
+
+
+@pytest.mark.parametrize(("B", "M"), [(1, 1), (1, 3), (2, 1), (2, 3)])
+def test_gather_rows_matches_indexing(B, M):
+    """Both branches (index_select for B == 1, gather otherwise) pick the same rows."""
+    R, K, D = 6, 11, 4
+    x = torch.randn(B * M, R, D)
+    index = torch.randint(0, R, (B, K))
+    got = gather_rows(x, index, M)
+    expected = torch.stack([x[b * M + m][index[b]] for b in range(B) for m in range(M)])
+    assert got.shape == (B * M, K, D)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("B", "M"), [(1, 1), (1, 3), (2, 2)])
+def test_broadcast_and_center_gather_with_multiplicity(B, M):
+    """The M replicas of a structure share its index and mask."""
+    N, T, D = 20, 6, 5
+    tok_idx, atom_pad_mask = _random_ids(B, N, T, num_pad=3)
+    per_token = torch.randn(B * M, T, D)
+    got = broadcast_tokens_to_atoms(per_token, tok_idx, ~atom_pad_mask.bool(), M)
+    for b in range(B):
+        for m in range(M):
+            row = b * M + m
+            expected = _broadcast_reference(
+                per_token[row : row + 1], tok_idx[b : b + 1], atom_pad_mask[b : b + 1]
+            )
+            torch.testing.assert_close(got[row : row + 1], expected, rtol=0, atol=0)
+
+    per_atom = torch.randn(B * M, N, D)
+    center = torch.randint(0, N, (B, T))
+    token_mask = torch.ones(B, T, dtype=torch.bool)
+    token_mask[:, -1] = False
+    got = gather_center_tokens_from_atomic(per_atom, center, token_mask, M)
+    for b in range(B):
+        for m in range(M):
+            row = b * M + m
+            expected = per_atom[row][center[b]] * token_mask[b][:, None]
+            torch.testing.assert_close(got[row], expected, rtol=0, atol=0)
 
 
 def test_broadcast_matches_reference():

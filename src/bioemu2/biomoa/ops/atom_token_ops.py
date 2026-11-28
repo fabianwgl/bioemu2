@@ -3,6 +3,28 @@
 import torch
 
 
+def gather_rows(
+    x: torch.Tensor,  # (B*M, R, D) rows to pick from
+    index: torch.Tensor,  # (B, K) row id per output slot, shared by the M replicas
+    multiplicity: int = 1,  # M: diffusion samples folded into the batch
+) -> torch.Tensor:  # (B*M, K, D)
+    """Pick rows along the second axis: ``out[b*M + m, k] = x[b*M + m, index[b, k]]``.
+
+    Sampling always has one structure per call (``B == 1``). ``index_select`` then takes the
+    1-D ``(K,)`` index, where ``gather`` needs it expanded to the full ``(B, M, K, D)`` output
+    shape. Both copy the same values, but on MPS the gather was 15 to 30 times slower for the
+    token/atom shapes and took about a fifth of a denoising step.
+    """
+    B, K = index.shape
+    M = multiplicity
+    R, D = x.shape[-2], x.shape[-1]
+    x = x.view(B, M, R, D)
+    if B == 1:
+        return x.index_select(2, index[0]).reshape(M, K, D)
+    idx = index.view(B, 1, K, 1).expand(B, M, K, D)
+    return torch.gather(x, 2, idx).reshape(B * M, K, D)
+
+
 def broadcast_tokens_to_atoms(
     per_token: torch.Tensor,  # (B*M, T, D) per-token features
     atom_to_token_ids: torch.Tensor,  # (B, N) token id per atom
@@ -15,15 +37,10 @@ def broadcast_tokens_to_atoms(
     them, avoiding a second full-size masked_fill over the ``(B, M, N, D)`` output. The shared
     ``(B, N)`` index and pad mask are broadcast over the ``M`` replica axis.
     """
-    B, N = atom_to_token_ids.shape
-    M = multiplicity
-    T, D = per_token.shape[-2], per_token.shape[-1]
-    per_token = torch.nn.functional.pad(
-        per_token.view(B, M, T, D), (0, 0, 0, 1)
-    )  # (B, M, T + 1, D), row T is 0
+    T = per_token.shape[-2]
+    per_token = torch.nn.functional.pad(per_token, (0, 0, 0, 1))  # (B * M, T + 1, D), row T is 0
     routed_ids = atom_to_token_ids.masked_fill(is_padded_atom, T)  # pads -> zero row
-    idx = routed_ids.view(B, 1, N, 1).expand(B, M, N, D)
-    return torch.gather(per_token, 2, idx).reshape(B * M, N, D)  # (B * M, N, D)
+    return gather_rows(per_token, routed_ids, multiplicity)  # (B * M, N, D)
 
 
 def scatter_mean_atoms_to_tokens(
@@ -68,9 +85,8 @@ def gather_center_tokens_from_atomic(
     """
     B, T = token_center_atom_index.shape
     M = multiplicity
-    N, D = x_atomic.shape[-2], x_atomic.shape[-1]
-    idx = token_center_atom_index.view(B, 1, T, 1).expand(B, M, T, D)
-    x_token = torch.gather(x_atomic.view(B, M, N, D), 2, idx)  # (B, M, T, D)
+    D = x_atomic.shape[-1]
+    x_token = gather_rows(x_atomic, token_center_atom_index, M).view(B, M, T, D)
     x_token = x_token.masked_fill(~token_mask.view(B, 1, T, 1), 0.0)  # zero padded tokens
     return x_token.reshape(B * M, T, D)
 
